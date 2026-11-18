@@ -1,0 +1,6 @@
+{
+  "name": "CodePulse Studio",
+  "description": "Mobile VS Code workspace with Gemini AI code completion and generation, cross-device cloud sync, offline editing, real-time collaboration, and version control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

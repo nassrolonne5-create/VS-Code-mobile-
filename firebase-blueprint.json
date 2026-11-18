@@ -1,0 +1,413 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Cross-device synchronized IDE preferences and customizable dark mode theme settings for a user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The UID of the authenticated developer."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the developer."
+        },
+        "themeId": {
+          "type": "string",
+          "enum": ["obsidian_dark", "monokai_pro", "dracula_night", "github_dimmed", "cyberpunk_neon"],
+          "description": "Selected dark mode editor theme identifier."
+        },
+        "fontSizeSp": {
+          "type": "integer",
+          "description": "Editor font size in scaled pixels (10..28)."
+        },
+        "tabSize": {
+          "type": "integer",
+          "description": "Number of spaces per indentation tab (2..8)."
+        },
+        "autoCompleteEnabled": {
+          "type": "boolean",
+          "description": "Whether Gemini AI auto-detect code completion is enabled."
+        },
+        "wordWrap": {
+          "type": "boolean",
+          "description": "Whether editor lines wrap automatically."
+        },
+        "showMinimap": {
+          "type": "boolean",
+          "description": "Whether the code overview minimap is displayed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "themeId",
+        "fontSizeSp",
+        "tabSize",
+        "autoCompleteEnabled",
+        "wordWrap",
+        "showMinimap",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "A synchronized multi-file coding workspace supporting offline editing, version control, and real-time collaboration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the project creator/owner."
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the project creator."
+        },
+        "name": {
+          "type": "string",
+          "description": "Project repository name."
+        },
+        "description": {
+          "type": "string",
+          "description": "Project description and architecture summary."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Active Git branch name."
+        },
+        "language": {
+          "type": "string",
+          "description": "Primary programming language of the workspace."
+        },
+        "shareCode": {
+          "type": "string",
+          "description": "Short invitation code for team collaboration."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list of authenticated collaborator UIDs (max 20) who have access to this workspace."
+        },
+        "collaboratorSummary": {
+          "type": "string",
+          "description": "Summary of active team members in the workspace."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerName",
+        "name",
+        "description",
+        "branch",
+        "language",
+        "shareCode",
+        "memberUids",
+        "collaboratorSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CodeFile": {
+      "title": "CodeFile",
+      "description": "A source code file within a project supporting offline persistence and real-time cursor synchronization.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "ID of the parent project."
+        },
+        "path": {
+          "type": "string",
+          "description": "Relative file path in the workspace tree (e.g., src/main/App.kt)."
+        },
+        "name": {
+          "type": "string",
+          "description": "File name including extension."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full text content of the source file."
+        },
+        "language": {
+          "type": "string",
+          "description": "Syntax language identifier (kotlin, typescript, python, rust, json, markdown)."
+        },
+        "cursorLine": {
+          "type": "integer",
+          "description": "Current 1-based line number of the last active editor cursor."
+        },
+        "cursorColumn": {
+          "type": "integer",
+          "description": "Current 1-based column number of the last active editor cursor."
+        },
+        "lastModifiedByUid": {
+          "type": "string",
+          "description": "UID of the developer who last saved or edited the file."
+        },
+        "lastModifiedByName": {
+          "type": "string",
+          "description": "Display name of the developer who last edited the file."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized bounded list of project member UIDs (max 20) for zero-latency security evaluation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the file was created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the file was last updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "projectId",
+        "path",
+        "name",
+        "content",
+        "language",
+        "cursorLine",
+        "cursorColumn",
+        "lastModifiedByUid",
+        "lastModifiedByName",
+        "memberUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommitRecord": {
+      "title": "CommitRecord",
+      "description": "An immutable version control commit snapshot for a project workspace.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "ID of the parent project."
+        },
+        "authorUid": {
+          "type": "string",
+          "description": "UID of the developer who created the commit."
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Display name of the commit author."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch name where the commit was recorded."
+        },
+        "commitHash": {
+          "type": "string",
+          "description": "Short Git-style SHA hash identifier."
+        },
+        "message": {
+          "type": "string",
+          "description": "Commit message describing the changes."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Diff statistics summary (files changed, insertions, deletions)."
+        },
+        "snapshotContent": {
+          "type": "string",
+          "description": "Serialized snapshot of workspace files at the time of commit for diffing and rollback."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized bounded list of project member UIDs (max 20)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the commit was recorded via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "projectId",
+        "authorUid",
+        "authorName",
+        "branch",
+        "commitHash",
+        "message",
+        "summary",
+        "snapshotContent",
+        "memberUids",
+        "createdAt"
+      ]
+    },
+    "CollabEvent": {
+      "title": "CollabEvent",
+      "description": "A real-time collaboration event, inline code review comment, or team task item.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "ID of the parent project."
+        },
+        "authorUid": {
+          "type": "string",
+          "description": "UID of the team member who created the event."
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Display name of the team member."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["comment", "presence", "review", "task"],
+          "description": "Type of collaboration activity."
+        },
+        "activeFile": {
+          "type": "string",
+          "description": "File path associated with the presence or inline code review."
+        },
+        "lineNumber": {
+          "type": "integer",
+          "description": "1-based line number referenced by the cursor or review comment."
+        },
+        "message": {
+          "type": "string",
+          "description": "Comment body, task description, or live status text."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "resolved", "active"],
+          "description": "Current resolution state of the item."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized bounded list of project member UIDs (max 20)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the event was created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the event was updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "projectId",
+        "authorUid",
+        "authorName",
+        "eventType",
+        "activeFile",
+        "lineNumber",
+        "message",
+        "status",
+        "memberUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CodeSnippet": {
+      "title": "CodeSnippet",
+      "description": "A reusable code snippet stored in the user's cross-device snippet repository.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID of the snippet owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable title of the snippet."
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Short trigger prefix (e.g. !flow, !comp, !try)."
+        },
+        "language": {
+          "type": "string",
+          "description": "Target programming language (kotlin, typescript, python, rust, json)."
+        },
+        "category": {
+          "type": "string",
+          "description": "Category tag (e.g. Coroutines, Compose UI, Networking, Error Handling)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Brief description of what the snippet does."
+        },
+        "code": {
+          "type": "string",
+          "description": "The reusable code template body to insert into the editor."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the snippet was created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the snippet was last updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "prefix",
+        "language",
+        "category",
+        "description",
+        "code",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserSettings",
+      "description": "Per-user IDE settings and customizable dark mode theme configuration."
+    },
+    "/users/{userId}/snippets/{snippetId}": {
+      "schema": "CodeSnippet",
+      "description": "User-authored reusable code snippets synchronized across devices."
+    },
+    "/projects/{projectId}": {
+      "schema": "Project",
+      "description": "Cloud-synchronized coding projects with offline editing and collaborator membership."
+    },
+    "/projects/{projectId}/files/{fileId}": {
+      "schema": "CodeFile",
+      "description": "Source code files belonging to a project workspace."
+    },
+    "/projects/{projectId}/commits/{commitId}": {
+      "schema": "CommitRecord",
+      "description": "Version control commit history and snapshots for a project."
+    },
+    "/projects/{projectId}/collab_events/{eventId}": {
+      "schema": "CollabEvent",
+      "description": "Real-time collaboration events, live cursors, code reviews, and team tasks."
+    }
+  }
+}

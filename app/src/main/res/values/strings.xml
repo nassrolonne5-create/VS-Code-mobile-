@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">CodePulse Studio</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="signing_in_google">Connecting Google Workspace…</string>
+    <string name="hero_banner_desc">CodePulse Studio cloud developer environment illustration</string>
+    <string name="auth_subtitle">Mobile VS Code workspace with Gemini AI auto-detect completion, cross-device Firestore sync, offline cache, Git version control, and real-time collaboration.</string>
+    <string name="sso_security_caption">Protected by Google Identity SSO, Firebase App Check, and zero-trust Firestore rules.</string>
+    <string name="tab_explorer">Explorer</string>
+    <string name="tab_git">Source Control</string>
+    <string name="tab_ai">Gemini AI</string>
+    <string name="tab_collab">Team Live</string>
+    <string name="tab_themes">Themes &amp; IDE</string>
+    <string name="new_project">New Workspace</string>
+    <string name="new_file">New File</string>
+    <string name="save_file">Save &amp; Sync</string>
+    <string name="auto_detect_complete">AI Auto-Complete</string>
+    <string name="commit_changes">Commit Snapshot</string>
+    <string name="sign_out">Sign Out</string>
+    <string name="offline_mode">Offline Mode</string>
+    <string name="online_synced">Cloud Synced</string>
+    <string name="pending_sync">Pending Sync</string>
+</resources>

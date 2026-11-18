@@ -1,0 +1,354 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMemberList(members) {
+      return members is list &&
+             members.size() >= 1 &&
+             members.size() <= 20 &&
+             members[0] is string &&
+             members[0].size() >= 1 &&
+             members[0].size() <= 128;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // 1. UserSettings Validation Blueprint
+    function isValidUserSettings(data) {
+      return data.keys().hasAll([
+               'userId', 'displayName', 'themeId', 'fontSizeSp', 'tabSize',
+               'autoCompleteEnabled', 'wordWrap', 'showMinimap', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'displayName', 'themeId', 'fontSizeSp', 'tabSize',
+               'autoCompleteEnabled', 'wordWrap', 'showMinimap', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.themeId is string && data.themeId.size() <= 40 &&
+             data.themeId in ['obsidian_dark', 'monokai_pro', 'dracula_night', 'github_dimmed', 'cyberpunk_neon'] &&
+             data.fontSizeSp is int && data.fontSizeSp >= 10 && data.fontSizeSp <= 28 &&
+             data.tabSize is int && data.tabSize >= 2 && data.tabSize <= 8 &&
+             data.autoCompleteEnabled is bool &&
+             data.wordWrap is bool &&
+             data.showMinimap is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 2. Project Validation Blueprint
+    function isValidProject(data) {
+      return data.keys().hasAll([
+               'ownerId', 'ownerName', 'name', 'description', 'branch',
+               'language', 'shareCode', 'memberUids', 'collaboratorSummary',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'ownerId', 'ownerName', 'name', 'description', 'branch',
+               'language', 'shareCode', 'memberUids', 'collaboratorSummary',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.description is string && data.description.size() <= 500 &&
+             data.branch is string && data.branch.size() >= 1 && data.branch.size() <= 60 &&
+             data.language is string && data.language.size() >= 1 && data.language.size() <= 40 &&
+             data.shareCode is string && data.shareCode.size() >= 1 && data.shareCode.size() <= 32 &&
+             isValidMemberList(data.memberUids) &&
+             data.ownerId in data.memberUids &&
+             data.collaboratorSummary is string && data.collaboratorSummary.size() <= 300 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 3. CodeFile Validation Blueprint
+    function isValidCodeFile(data) {
+      return data.keys().hasAll([
+               'projectId', 'path', 'name', 'content', 'language',
+               'cursorLine', 'cursorColumn', 'lastModifiedByUid',
+               'lastModifiedByName', 'memberUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'projectId', 'path', 'name', 'content', 'language',
+               'cursorLine', 'cursorColumn', 'lastModifiedByUid',
+               'lastModifiedByName', 'memberUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.projectId is string && data.projectId.size() >= 1 && data.projectId.size() <= 128 &&
+             data.path is string && data.path.size() >= 1 && data.path.size() <= 160 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.content is string && data.content.size() <= 100000 &&
+             data.language is string && data.language.size() >= 1 && data.language.size() <= 40 &&
+             data.cursorLine is int && data.cursorLine >= 1 && data.cursorLine <= 100000 &&
+             data.cursorColumn is int && data.cursorColumn >= 1 && data.cursorColumn <= 10000 &&
+             data.lastModifiedByUid is string && data.lastModifiedByUid.size() >= 1 && data.lastModifiedByUid.size() <= 128 &&
+             data.lastModifiedByName is string && data.lastModifiedByName.size() >= 1 && data.lastModifiedByName.size() <= 100 &&
+             isValidMemberList(data.memberUids) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 4. CommitRecord Validation Blueprint
+    function isValidCommitRecord(data) {
+      return data.keys().hasAll([
+               'projectId', 'authorUid', 'authorName', 'branch',
+               'commitHash', 'message', 'summary', 'snapshotContent',
+               'memberUids', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'projectId', 'authorUid', 'authorName', 'branch',
+               'commitHash', 'message', 'summary', 'snapshotContent',
+               'memberUids', 'createdAt'
+             ]) &&
+             data.projectId is string && data.projectId.size() >= 1 && data.projectId.size() <= 128 &&
+             data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
+             data.branch is string && data.branch.size() >= 1 && data.branch.size() <= 60 &&
+             data.commitHash is string && data.commitHash.size() >= 4 && data.commitHash.size() <= 40 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+             data.summary is string && data.summary.size() <= 500 &&
+             data.snapshotContent is string && data.snapshotContent.size() <= 100000 &&
+             isValidMemberList(data.memberUids) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // 5. CollabEvent Validation Blueprint
+    function isValidCollabEvent(data) {
+      return data.keys().hasAll([
+               'projectId', 'authorUid', 'authorName', 'eventType',
+               'activeFile', 'lineNumber', 'message', 'status',
+               'memberUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'projectId', 'authorUid', 'authorName', 'eventType',
+               'activeFile', 'lineNumber', 'message', 'status',
+               'memberUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.projectId is string && data.projectId.size() >= 1 && data.projectId.size() <= 128 &&
+             data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100 &&
+             data.eventType is string && data.eventType.size() <= 20 &&
+             data.eventType in ['comment', 'presence', 'review', 'task'] &&
+             data.activeFile is string && data.activeFile.size() <= 160 &&
+             data.lineNumber is int && data.lineNumber >= 1 && data.lineNumber <= 100000 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+             data.status is string && data.status.size() <= 20 &&
+             data.status in ['open', 'resolved', 'active'] &&
+             isValidMemberList(data.memberUids) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 6. CodeSnippet Validation Blueprint
+    function isValidCodeSnippet(data) {
+      return data.keys().hasAll([
+               'userId', 'title', 'prefix', 'language',
+               'category', 'description', 'code', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'title', 'prefix', 'language',
+               'category', 'description', 'code', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.prefix is string && data.prefix.size() >= 1 && data.prefix.size() <= 30 &&
+             data.language is string && data.language.size() >= 1 && data.language.size() <= 40 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+             data.description is string && data.description.size() <= 300 &&
+             data.code is string && data.code.size() >= 1 && data.code.size() <= 20000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // Collection 1: /users/{userId}
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       isValidUserSettings(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserSettings(incoming()) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'themeId', 'fontSizeSp', 'tabSize',
+                         'autoCompleteEnabled', 'wordWrap', 'showMinimap', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      // Subcollection 1a: /users/{userId}/snippets/{snippetId}
+      match /snippets/{snippetId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(snippetId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(snippetId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == request.auth.uid &&
+                         isValidCodeSnippet(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(snippetId) &&
+                         isValidCodeSnippet(incoming()) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'prefix', 'language', 'category',
+                           'description', 'code', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(snippetId) &&
+                         request.auth.uid == userId;
+      }
+    }
+
+    // Collection 2: /projects/{projectId}
+    match /projects/{projectId} {
+      allow get: if isSignedIn() && isValidId(projectId) && request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(projectId) &&
+                       incoming().ownerId == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       isValidProject(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(projectId) &&
+                       isValidProject(incoming()) &&
+                       request.auth.uid in existing().memberUids &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().shareCode == existing().shareCode &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'description', 'branch', 'language',
+                         'memberUids', 'collaboratorSummary', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(projectId) &&
+                       existing().ownerId == request.auth.uid;
+
+      // Subcollection 2a: /projects/{projectId}/files/{fileId}
+      match /files/{fileId} {
+        allow get: if isSignedIn() && isValidId(projectId) && isValidId(fileId) && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(fileId) &&
+                         isValidCodeFile(incoming()) &&
+                         incoming().projectId == projectId &&
+                         incoming().lastModifiedByUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/projects/$(projectId));
+
+        allow update: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(fileId) &&
+                         isValidCodeFile(incoming()) &&
+                         request.auth.uid in existing().memberUids &&
+                         incoming().projectId == existing().projectId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().lastModifiedByUid == request.auth.uid &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'path', 'name', 'content', 'language',
+                           'cursorLine', 'cursorColumn', 'lastModifiedByUid',
+                           'lastModifiedByName', 'memberUids', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(fileId) &&
+                         request.auth.uid in existing().memberUids;
+      }
+
+      // Subcollection 2b: /projects/{projectId}/commits/{commitId}
+      match /commits/{commitId} {
+        allow get: if isSignedIn() && isValidId(projectId) && isValidId(commitId) && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(commitId) &&
+                         isValidCommitRecord(incoming()) &&
+                         incoming().projectId == projectId &&
+                         incoming().authorUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/projects/$(projectId));
+
+        // Commits are immutable history snapshots
+        allow update, delete: if false;
+      }
+
+      // Subcollection 2c: /projects/{projectId}/collab_events/{eventId}
+      match /collab_events/{eventId} {
+        allow get: if isSignedIn() && isValidId(projectId) && isValidId(eventId) && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(eventId) &&
+                         isValidCollabEvent(incoming()) &&
+                         incoming().projectId == projectId &&
+                         incoming().authorUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/projects/$(projectId));
+
+        allow update: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(eventId) &&
+                         isValidCollabEvent(incoming()) &&
+                         request.auth.uid in existing().memberUids &&
+                         incoming().projectId == existing().projectId &&
+                         incoming().authorUid == existing().authorUid &&
+                         incoming().eventType == existing().eventType &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'activeFile', 'lineNumber', 'message', 'status', 'memberUids', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(projectId) &&
+                         isValidId(eventId) &&
+                         existing().authorUid == request.auth.uid;
+      }
+    }
+  }
+}
