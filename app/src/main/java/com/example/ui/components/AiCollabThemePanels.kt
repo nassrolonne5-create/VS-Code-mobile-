@@ -1,6 +1,10 @@
 package com.example.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,19 +32,25 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.OfflineBolt
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Shield
@@ -70,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -91,6 +102,7 @@ import com.example.data.remote.AiVendorGroup
 import com.example.data.remote.MultiModelAiClient
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.AiUiState
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -119,12 +131,24 @@ fun GeminiCopilotPanel(
     onOpenWorkspaceFileByPath: (String) -> Unit = {},
     onConfirmAgentDeleteFile: (String, String) -> Unit = { _, _ -> },
     onDismissAgentDeleteFile: (String, String) -> Unit = { _, _ -> },
+    isExpanded: Boolean = false,
+    onToggleExpand: () -> Unit = {},
+    appLanguage: String = "en",
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val activeProvider = selectedProvider?.let { sel ->
         availableModels.find { it.id == sel.id }
     } ?: availableModels.firstOrNull()
     var customPrompt by remember { mutableStateOf("") }
+    var copiedTurnId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedTurnId) {
+        if (copiedTurnId != null) {
+            delay(1800L)
+            copiedTurnId = null
+        }
+    }
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(5)
     ) { uris ->
@@ -171,18 +195,56 @@ fun GeminiCopilotPanel(
                     fontWeight = FontWeight.Bold
                 )
             }
-            Box(
-                modifier = Modifier
-                    .background(palette.selectionBg, RoundedCornerShape(3.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = activeProvider?.badge ?: "NO AUTH",
-                    color = Color.White,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (isExpanded) palette.primaryAccent.copy(alpha = 0.25f) else palette.editorBg)
+                        .border(
+                            0.7.dp,
+                            if (isExpanded) palette.primaryAccent else palette.borderColor,
+                            RoundedCornerShape(4.dp)
+                        )
+                        .clickable { onToggleExpand() }
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                        .testTag("copilot_expand_chat_button")
+                ) {
+                    Icon(
+                        imageVector = if (isExpanded) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                        contentDescription = if (isExpanded) "Restore Chat Size" else "Expand Chat Fullscreen",
+                        tint = if (isExpanded) palette.primaryAccent else palette.textPrimary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (isExpanded) {
+                            if (appLanguage == "ar") "تصغير" else "Restore"
+                        } else {
+                            if (appLanguage == "ar") "تكبير" else "Expand"
+                        },
+                        color = if (isExpanded) palette.primaryAccent else palette.textPrimary,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .background(palette.selectionBg, RoundedCornerShape(3.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = activeProvider?.badge ?: "NO AUTH",
+                        color = Color.White,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -235,7 +297,7 @@ fun GeminiCopilotPanel(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "• Sign in with Google SSO on the Welcome tab to unlock Google Gemini 3.8 Flash, 3.5 Flash-Lite & 4 Argon.\n• Or verify an Anthropic Claude, DeepSeek, or Google AI Studio API key to load live models from your account.",
+                    text = "• Sign in with Google SSO on the Welcome tab to unlock Google Gemini 3.8 Flash & Gemini 4 (Argon, Hydrogen, Carbon).\n• Or verify an Anthropic Claude, DeepSeek, or Google AI Studio API key to load live models from your account.",
                     color = palette.textSecondary,
                     fontSize = 10.sp
                 )
@@ -672,6 +734,13 @@ fun GeminiCopilotPanel(
                     val hasApplicableCode = !isUser && !turn.isError &&
                         (turn.codeText.isNotBlank() || turn.content.contains("```") || turn.isCodeEdit)
                     val codeToApply = turn.codeText.ifBlank { turn.content }
+                    val displayBodyText = if (hasApplicableCode && turn.codeText.isNotBlank() && !turn.content.contains(turn.codeText)) {
+                        "${turn.content}\n\n${turn.codeText}"
+                    } else {
+                        turn.content
+                    }
+                    val isCopied = copiedTurnId == turn.id
+                    val isCodeCopied = copiedTurnId == "${turn.id}_code"
 
                     Surface(
                         color = when {
@@ -699,19 +768,116 @@ fun GeminiCopilotPanel(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (isUser) "YOU" else (turn.modelBadge.ifBlank { activeProvider?.displayName ?: "AI" }).uppercase(),
+                                    text = if (isUser) {
+                                        if (appLanguage == "ar") "أنت" else "YOU"
+                                    } else {
+                                        (turn.modelBadge.ifBlank { activeProvider?.displayName ?: "AI" }).uppercase()
+                                    },
                                     color = if (isUser) palette.primaryAccent else if (turn.isError) palette.syntaxKeyword else palette.secondaryAccent,
                                     fontFamily = JetBrainsMonoFontFamily,
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold
                                 )
-                                if (turn.timestampLabel.isNotBlank()) {
-                                    Text(
-                                        text = turn.timestampLabel,
-                                        color = palette.textSecondary,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontSize = 8.5.sp
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (turn.timestampLabel.isNotBlank()) {
+                                        Text(
+                                            text = turn.timestampLabel,
+                                            color = palette.textSecondary,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 8.5.sp
+                                        )
+                                    }
+                                    if (displayBodyText.isNotBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (isCopied) Color(0xFF173628) else palette.sidebarBg)
+                                                .border(
+                                                    0.5.dp,
+                                                    if (isCopied) Color(0xFF4EC9B0) else palette.borderColor,
+                                                    RoundedCornerShape(4.dp)
+                                                )
+                                                .clickable {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("CodePulse AI Response", displayBodyText))
+                                                    copiedTurnId = turn.id
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (appLanguage == "ar") "✓ تم نسخ الرد إلى الحافظة" else "✓ Copied response to clipboard",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                                .testTag("copilot_copy_turn_${turn.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                                contentDescription = if (appLanguage == "ar") "نسخ الرد" else "Copy response",
+                                                tint = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = if (isCopied) {
+                                                    if (appLanguage == "ar") "تم النسخ" else "Copied"
+                                                } else {
+                                                    if (appLanguage == "ar") "نسخ" else "Copy"
+                                                },
+                                                color = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontSize = 8.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    if (!isUser && turn.codeText.isNotBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (isCodeCopied) Color(0xFF173628) else palette.sidebarBg)
+                                                .border(
+                                                    0.5.dp,
+                                                    if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent.copy(alpha = 0.6f),
+                                                    RoundedCornerShape(4.dp)
+                                                )
+                                                .clickable {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("CodePulse AI Code", turn.codeText))
+                                                    copiedTurnId = "${turn.id}_code"
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (appLanguage == "ar") "✓ تم نسخ الكود" else "✓ Copied code",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                                .testTag("copilot_copy_code_${turn.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCodeCopied) Icons.Default.Check else Icons.Default.Code,
+                                                contentDescription = if (appLanguage == "ar") "نسخ الكود" else "Copy code",
+                                                tint = if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = if (isCodeCopied) {
+                                                    if (appLanguage == "ar") "نُسخ" else "Copied"
+                                                } else {
+                                                    if (appLanguage == "ar") "الكود" else "Code"
+                                                },
+                                                color = if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontSize = 8.5.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(4.dp))
@@ -767,16 +933,14 @@ fun GeminiCopilotPanel(
                                     }
                                 }
                             }
-                            Text(
-                                text = if (hasApplicableCode && turn.codeText.isNotBlank()) {
-                                    "${turn.content}\n\n${turn.codeText}"
-                                } else {
-                                    turn.content
-                                },
-                                color = if (turn.isError) palette.syntaxKeyword else palette.textPrimary,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = displayBodyText,
+                                    color = if (turn.isError) palette.syntaxKeyword else palette.textPrimary,
+                                    fontSize = if (isExpanded) 12.5.sp else 11.5.sp,
+                                    lineHeight = if (isExpanded) 18.sp else 16.sp
+                                )
+                            }
                             if (turn.agentBadges.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(6.dp))
                                 FlowRow(
@@ -993,6 +1157,16 @@ private fun AiResponseCard(
     onInsertAtCursor: () -> Unit,
     onReplaceFile: () -> Unit
 ) {
+    val context = LocalContext.current
+    var isCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isCopied) {
+        if (isCopied) {
+            delay(1800L)
+            isCopied = false
+        }
+    }
+
     Surface(
         color = palette.editorBg,
         shape = RoundedCornerShape(4.dp),
@@ -1011,18 +1185,56 @@ private fun AiResponseCard(
                     color = palette.primaryAccent,
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
+                if (outputText.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isCopied) Color(0xFF173628) else palette.sidebarBg)
+                            .border(
+                                0.5.dp,
+                                if (isCopied) Color(0xFF4EC9B0) else palette.borderColor,
+                                RoundedCornerShape(4.dp)
+                            )
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("CodePulse AI Output", outputText))
+                                isCopied = true
+                                Toast.makeText(context, "✓ Copied output to clipboard", Toast.LENGTH_SHORT).show()
+                            }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "Copy output",
+                            tint = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isCopied) "Copied" else "Copy",
+                            color = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            Text(
-                text = highlightCode(outputText, palette),
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 12.sp,
-                lineHeight = 17.sp
-            )
+            SelectionContainer {
+                Text(
+                    text = highlightCode(outputText, palette),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -1325,13 +1537,17 @@ fun ThemesAndSettingsPanel(
     onClearProviderKey: (AiVendorGroup) -> Unit = {},
     isLivePentestingEnabled: Boolean = false,
     onToggleLivePentestingMode: (Boolean) -> Unit = {},
-    onLaunchLivePentestAudit: () -> Unit = {},
-    onLaunchWebsitePentestAudit: (String) -> Unit = {},
+    onLaunchWebsitePentestAudit: (String, String) -> Unit = { _, _ -> },
+    onScanWebsiteToProblems: (String, String) -> Unit = { _, _ -> },
+    hasLastSecurityReport: Boolean = false,
+    onSaveLastSecurityReport: () -> Unit = {},
+    onRunDirectoryVulnScanner: () -> Unit = {},
     isForceSelectedGoogleModel: Boolean = false,
     onToggleForceSelectedGoogleModel: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var websiteAuditUrl by remember { mutableStateOf("") }
+    var websiteScanProfile by remember { mutableStateOf("deep") }
     val savedAnthropicKey = MultiModelAiClient.effectiveAnthropicApiKey()
     val savedAnthropicBaseUrl = MultiModelAiClient.effectiveAnthropicBaseUrl()
     val savedDeepSeekKey = MultiModelAiClient.effectiveDeepSeekApiKey()
@@ -1351,21 +1567,16 @@ fun ThemesAndSettingsPanel(
     var deepSeekDraft by remember { mutableStateOf(savedDeepSeekKey) }
     var googleDraft by remember { mutableStateOf(savedGoogleKey) }
 
-    LaunchedEffect(savedAnthropicKey) {
-        anthropicDraft = savedAnthropicKey
-        if (savedAnthropicKey.startsWith("sk-ant-oat")) anthropicAuthMethod = 1
-    }
-    LaunchedEffect(savedAnthropicBaseUrl) {
-        anthropicBaseUrlDraft = savedAnthropicBaseUrl
-        if (savedAnthropicBaseUrl != MultiModelAiClient.DEFAULT_ANTHROPIC_BASE_URL && !savedAnthropicKey.startsWith("sk-ant-oat")) {
+    LaunchedEffect(savedAnthropicKey, savedAnthropicBaseUrl, savedDeepSeekKey, savedGoogleKey) {
+        if (anthropicDraft != savedAnthropicKey) anthropicDraft = savedAnthropicKey
+        if (anthropicBaseUrlDraft != savedAnthropicBaseUrl) anthropicBaseUrlDraft = savedAnthropicBaseUrl
+        if (savedAnthropicKey.startsWith("sk-ant-oat")) {
+            anthropicAuthMethod = 1
+        } else if (savedAnthropicBaseUrl != MultiModelAiClient.DEFAULT_ANTHROPIC_BASE_URL) {
             anthropicAuthMethod = 2
         }
-    }
-    LaunchedEffect(savedDeepSeekKey) {
-        deepSeekDraft = savedDeepSeekKey
-    }
-    LaunchedEffect(savedGoogleKey) {
-        googleDraft = savedGoogleKey
+        if (deepSeekDraft != savedDeepSeekKey) deepSeekDraft = savedDeepSeekKey
+        if (googleDraft != savedGoogleKey) googleDraft = savedGoogleKey
     }
 
     val anthropicModels = remember(availableAiModels) {
@@ -1444,9 +1655,11 @@ fun ThemesAndSettingsPanel(
                     color = if (isLivePentestingEnabled) Color(0xFF4EC9B0) else palette.borderColor,
                     shape = RoundedCornerShape(10.dp)
                 )
-                .padding(10.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1465,9 +1678,9 @@ fun ThemesAndSettingsPanel(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (appLanguage == "ar") {
-                                "وضع الاختبار الأمني الحي (LIVE PENTESTING MODE)"
+                                "وضع الاختبار الأمني للمواقع (LIVE WEBSITE PENTESTING)"
                             } else {
-                                "LIVE PENTESTING MODE (AI SECURITY AUDITOR)"
+                                "LIVE WEBSITE PENTESTING (WEBSITES ONLY)"
                             },
                             color = palette.textPrimary,
                             fontFamily = JetBrainsMonoFontFamily,
@@ -1492,9 +1705,9 @@ fun ThemesAndSettingsPanel(
 
                 Text(
                     text = if (appLanguage == "ar") {
-                        "يمكّن جميع نماذج الذكاء الاصطناعي المتاحة (Gemini, Claude, DeepSeek) من إجراء فحص أمني حي للكود (OWASP / CWE SAST) وفحص أمن المواقع الإلكترونية (TLS، رؤوس الأمان، ملفات تعريف الارتباط، CORS، security.txt)."
+                        "جميع أدوات الاختبار الأمني الحي (Live Pentesting) مطبّقة على المواقع الإلكترونية فقط وليس على التطبيق نفسه: فحص TLS والتشفير، سياسة CSP، رؤوس الأمان (HSTS/COOP/CORP/OPTIONS)، ملفات الارتباط وCORS، نماذج CSRF، فحص حزم JavaScript الثابت (DOM XSS / postMessage / SQL / المفاتيح / مسارات API)، ملفات RFC (security.txt / robots.txt / assetlinks / OIDC)، وسجلات DNS (SPF/DMARC/CAA)."
                     } else {
-                        "Enables all available AI models (Gemini, Claude, DeepSeek) to perform live OWASP/CWE workspace audits and non-intrusive website security audits (TLS cert, HTTP security headers, cookies, CORS, HTML posture)."
+                        "Strictly targets external WEBSITES & domains only — never scans the CodePulse app or local workspace. Passive non-intrusive inspection: TLS/Ciphers, deep CSP, security headers (HSTS/COOP/CORP/OPTIONS), Cookies, CORS, POST CSRF forms, first-party JS bundles (DOM XSS, postMessage('*'), exposed secrets, routes), RFC metadata, and DNS (SPF/DMARC/CAA)."
                     },
                     color = palette.textSecondary,
                     fontSize = 10.5.sp,
@@ -1508,9 +1721,9 @@ fun ThemesAndSettingsPanel(
                 ) {
                     CompactVsCodeButton(
                         text = if (isLivePentestingEnabled) {
-                            if (appLanguage == "ar") "🛡️ إيقاف Live Pentesting" else "🛡️ Disable Live Pentesting"
+                            if (appLanguage == "ar") "🛡️ إيقاف فحص المواقع" else "🛡️ Disable Website Pentesting"
                         } else {
-                            if (appLanguage == "ar") "🛡️ تفعيل Live Pentesting" else "🛡️ Enable Live Pentesting"
+                            if (appLanguage == "ar") "🛡️ تفعيل فحص المواقع" else "🛡️ Enable Website Pentesting"
                         },
                         onClick = { onToggleLivePentestingMode(!isLivePentestingEnabled) },
                         palette = palette,
@@ -1529,28 +1742,12 @@ fun ThemesAndSettingsPanel(
                 }
 
                 if (isLivePentestingEnabled) {
-                    CompactVsCodeButton(
-                        text = if (appLanguage == "ar") {
-                            "⚡ بدء فحص أمني حي للمشروع عبر الذكاء الاصطناعي"
-                        } else {
-                            "⚡ Run Live Workspace Pentest & Audit"
-                        },
-                        onClick = onLaunchLivePentestAudit,
-                        palette = palette,
-                        containerColor = palette.sidebarBg,
-                        borderColor = Color(0xFF4EC9B0),
-                        contentColor = Color(0xFF4EC9B0),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("run_live_pentest_audit_button")
-                    )
-
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = if (appLanguage == "ar") {
-                            "🌐 فحص أمني حي لموقع إلكتروني (Website Live Pentest):"
+                            "🌐 فحص واختبار أمان موقع إلكتروني (Non-Intrusive Website Pentest):"
                         } else {
-                            "🌐 LIVE WEBSITE SECURITY AUDIT (NON-INTRUSIVE):"
+                            "🌐 TARGET WEBSITE URL OR DOMAIN:"
                         },
                         color = Color(0xFF4EC9B0),
                         fontFamily = JetBrainsMonoFontFamily,
@@ -1566,13 +1763,49 @@ fun ThemesAndSettingsPanel(
                             .fillMaxWidth()
                             .testTag("website_pentest_url_input")
                     )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val profiles = listOf(
+                            "deep" to (if (appLanguage == "ar") "شامل (Full)" else "Full Hunt"),
+                            "js" to (if (appLanguage == "ar") "JS و DOM" else "JS & DOM"),
+                            "dns" to "DNS / SPF / DMARC",
+                            "meta" to (if (appLanguage == "ar") "Metadata / OIDC" else "RFC Meta")
+                        )
+                        profiles.forEach { (id, label) ->
+                            val selected = websiteScanProfile == id
+                            Surface(
+                                color = if (selected) Color(0xFF16825D) else palette.sidebarBg,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) Color(0xFF4EC9B0) else palette.borderColor,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { websiteScanProfile = id }
+                                    .testTag("website_scan_profile_$id")
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else palette.textSecondary,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
                     CompactVsCodeButton(
                         text = if (appLanguage == "ar") {
-                            "🌐 فحص أمان الموقع الحي (TLS / Headers / CORS)"
+                            "🌐 اختبار الموقع بالذكاء الاصطناعي وتوليد تقرير كامل"
                         } else {
-                            "🌐 Audit Website Security Now"
+                            "🌐 Run AI Website Pentest & Full Report"
                         },
-                        onClick = { onLaunchWebsitePentestAudit(websiteAuditUrl) },
+                        onClick = { onLaunchWebsitePentestAudit(websiteAuditUrl, websiteScanProfile) },
                         enabled = websiteAuditUrl.isNotBlank(),
                         palette = palette,
                         containerColor = Color(0xFF16825D),
@@ -1582,6 +1815,39 @@ fun ThemesAndSettingsPanel(
                             .fillMaxWidth()
                             .testTag("audit_website_pentest_button")
                     )
+                    CompactVsCodeButton(
+                        text = if (appLanguage == "ar") {
+                            "🔍 فحص الموقع مباشر ← لوحة Problems (CWE والحلول)"
+                        } else {
+                            "🔍 Scan Website → Problems Panel"
+                        },
+                        onClick = { onScanWebsiteToProblems(websiteAuditUrl, websiteScanProfile) },
+                        enabled = websiteAuditUrl.isNotBlank(),
+                        palette = palette,
+                        containerColor = palette.sidebarBg,
+                        borderColor = Color(0xFF4EC9B0),
+                        contentColor = Color(0xFF4EC9B0),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("scan_website_to_problems_button")
+                    )
+                    if (hasLastSecurityReport) {
+                        CompactVsCodeButton(
+                            text = if (appLanguage == "ar") {
+                                "📄 حفظ تقرير الموقع في docs/SECURITY_AUDIT_REPORT.md"
+                            } else {
+                                "📄 Save Website Report (docs/SECURITY_AUDIT_REPORT.md)"
+                            },
+                            onClick = onSaveLastSecurityReport,
+                            palette = palette,
+                            containerColor = palette.sidebarBg,
+                            borderColor = palette.primaryAccent,
+                            contentColor = palette.textPrimary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("save_security_report_button")
+                        )
+                    }
                 }
             }
         }
@@ -1599,9 +1865,11 @@ fun ThemesAndSettingsPanel(
                     color = if (isForceSelectedGoogleModel) Color(0xFFDCDCAA) else palette.borderColor,
                     shape = RoundedCornerShape(10.dp)
                 )
-                .padding(10.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1681,9 +1949,11 @@ fun ThemesAndSettingsPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .border(1.dp, palette.borderColor, RoundedCornerShape(10.dp))
-                .padding(10.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1928,9 +2198,9 @@ fun ThemesAndSettingsPanel(
                 SettingsProviderApiKeyCard(
                     title = "Google Gemini (AI Studio Key)",
                     subtitle = if (isSignedIn) {
-                        "Google SSO active (${googleSsoModels.size} Firebase models). Optional AI Studio key adds direct Gemini 2.5/3 models."
+                        "Google SSO active (${googleSsoModels.size} Gemini 3.8+/4 models). Optional AI Studio key adds direct Gemini 3.8 Flash & Gemini 4 models."
                     } else {
-                        "Sign in on Welcome tab for Firebase SSO, or save a Google AI Studio key (AIza…) in DataStore."
+                        "Sign in on Welcome tab for Firebase SSO, or save a Google AI Studio key (AIza…) for Gemini 3.8 Flash & Gemini 4+."
                     },
                     placeholder = "AIza…",
                     keyDraft = googleDraft,
@@ -2062,13 +2332,6 @@ fun ThemesAndSettingsPanel(
 
         // Toggles
         SettingToggleRow(
-            title = "Live Pentesting Mode (AI Security Audit)",
-            subtitle = "Allow AI models to run live OWASP SAST scans & HTTP security posture checks",
-            checked = isLivePentestingEnabled,
-            palette = palette,
-            onCheckedChange = onToggleLivePentestingMode
-        )
-        SettingToggleRow(
             title = "Gemini AI Auto-Detect Completion",
             subtitle = "Contextual completions powered by gemini-3.8-flash",
             checked = settings.autoCompleteEnabled,
@@ -2095,6 +2358,32 @@ fun ThemesAndSettingsPanel(
             checked = isOfflineMode,
             palette = palette,
             onCheckedChange = { onToggleOfflineMode() }
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = if (appLanguage == "ar") "تحليل الكود المحلي (WORKSPACE CODE DIAGNOSTICS)" else "WORKSPACE CODE DIAGNOSTICS",
+            color = palette.textSecondary,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        CompactVsCodeButton(
+            text = if (appLanguage == "ar") {
+                "🔎 فحص مجلد المشروع (CWE & SQL Scanner → Problems)"
+            } else {
+                "🔎 Crawl Project Code Directory (CWE & SQL → Problems)"
+            },
+            onClick = onRunDirectoryVulnScanner,
+            palette = palette,
+            containerColor = palette.editorBg,
+            borderColor = palette.primaryAccent,
+            contentColor = palette.textPrimary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("run_directory_cwe_scanner_button")
         )
 
         Spacer(modifier = Modifier.height(16.dp))

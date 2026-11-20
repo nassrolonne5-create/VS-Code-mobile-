@@ -79,9 +79,10 @@ fun GlobalSearchAndReplacePanel(
             emptyList()
         } else {
             val list = mutableListOf<SearchMatchResult>()
-            for (file in files) {
+            outer@ for (file in files) {
                 val content = if (file.id == activeFileId) activeBuffer else file.content
-                content.lines().forEachIndexed { idx, line ->
+                var idx = 0
+                for (line in content.lineSequence()) {
                     val colIdx = line.indexOf(q, ignoreCase = !matchCase)
                     if (colIdx >= 0) {
                         list.add(
@@ -89,10 +90,12 @@ fun GlobalSearchAndReplacePanel(
                                 file = file,
                                 line = idx + 1,
                                 column = colIdx + 1,
-                                linePreview = line.trim()
+                                linePreview = line.trim().take(160)
                             )
                         )
+                        if (list.size >= 250) break@outer
                     }
+                    idx++
                 }
             }
             list
@@ -273,12 +276,20 @@ fun RunAndDebugPanel(
     onStartOrStopDebug: () -> Unit,
     onToggleBreakpoint: (Int) -> Unit,
     onJumpToLine: (Int) -> Unit,
+    onRunInCloudSandbox: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val watchExpressions = remember {
         mutableStateListOf("activeFile.language", "buffer.lines().size", "cursorLine")
     }
     var newWatchInput by remember { mutableStateOf("") }
+    var sandboxStdin by remember { mutableStateOf("") }
+    val resolvedSandboxEngine = remember(activeFile?.language, activeFile?.name) {
+        com.example.data.remote.CodeExecutionEngine.resolveWandboxCompiler(
+            language = activeFile?.language ?: "kotlin",
+            fileName = activeFile?.name ?: "Main.kt"
+        ) ?: "Local JVM / Expression Runner"
+    }
 
     // Extract local variables from active buffer for realistic inspection
     val extractedVariables = remember(activeBuffer) {
@@ -336,6 +347,75 @@ fun RunAndDebugPanel(
                     } else {
                         "Run & Debug ${activeFile?.name ?: "Workspace"} (F5)"
                     },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Cloud Sandbox Runner (Wandbox + Local JVM)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.editorBg, RoundedCornerShape(4.dp))
+                .border(0.5.dp, palette.borderColor, RoundedCornerShape(4.dp))
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "CLOUD SANDBOX RUNNER",
+                    color = Color(0xFF4EC9B0),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = resolvedSandboxEngine,
+                    color = palette.textSecondary,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 9.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            CompactVsCodeTextField(
+                value = sandboxStdin,
+                onValueChange = { sandboxStdin = it },
+                placeholder = "Optional stdin input (for Python/C++/JS/etc.)…",
+                palette = palette,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_sandbox_stdin_input")
+            )
+            Button(
+                onClick = { onRunInCloudSandbox(sandboxStdin) },
+                shape = RoundedCornerShape(3.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.primaryAccent,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("run_in_cloud_sandbox_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Execute in Cloud Sandbox",
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "▶ Execute in Cloud Sandbox",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,

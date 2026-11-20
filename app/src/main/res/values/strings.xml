@@ -2,6 +2,8 @@
     <string name="app_name">CodePulse Studio</string>
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="signing_in_google">Connecting Google Workspace…</string>
+    <string name="connect_ai">Connect AI</string>
+    <string name="ai_keys_connected">AI Keys (%1$d)</string>
     <string name="hero_banner_desc">CodePulse Studio cloud developer environment illustration</string>
     <string name="auth_subtitle">Mobile VS Code workspace with Gemini AI auto-detect completion, cross-device Firestore sync, offline cache, Git version control, and real-time collaboration.</string>
     <string name="sso_security_caption">Protected by Google Identity SSO, Firebase App Check, and zero-trust Firestore rules.</string>

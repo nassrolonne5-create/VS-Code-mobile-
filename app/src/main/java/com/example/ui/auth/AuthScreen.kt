@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -251,14 +252,15 @@ fun GoogleSignInButton(
             )
         },
         enabled = !isLoading,
-        shape = RoundedCornerShape(3.dp),
+        shape = RoundedCornerShape(4.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = Color(0xFF007ACC),
             contentColor = Color.White
         ),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         modifier = modifier
             .fillMaxWidth()
-            .height(38.dp)
+            .heightIn(min = 48.dp)
             .testTag("google_sign_in_button")
     ) {
         if (isLoading) {
@@ -271,19 +273,23 @@ fun GoogleSignInButton(
             Text(
                 text = stringResource(R.string.signing_in_google),
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
+                fontSize = 13.sp,
+                maxLines = 2,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
         } else {
             Icon(
                 imageVector = Icons.Default.Code,
                 contentDescription = stringResource(R.string.sign_in_with_google),
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(17.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.sign_in_with_google),
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
+                fontSize = 13.sp,
+                maxLines = 2,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
         }
     }

@@ -34,16 +34,17 @@ private val TYPE_REGEX = Regex(
 
 private val FUNCTION_CALL_REGEX = Regex("\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()")
 private val NUMBER_REGEX = Regex("\\b\\d+(\\.\\d+)?[Lfd]?\\b")
-private val STRING_REGEX = Regex("\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)*'")
-private val COMMENT_REGEX = Regex("(//.*$|#.*$)", RegexOption.MULTILINE)
+private const val MAX_HIGHLIGHT_CHARS = 18_000
 
 fun highlightCode(code: String, palette: IdeThemePalette): AnnotatedString {
     return buildAnnotatedString {
         append(code)
         if (code.isEmpty()) return@buildAnnotatedString
+        val scanLen = code.length.coerceAtMost(MAX_HIGHLIGHT_CHARS)
+        val scanTarget = if (code.length > scanLen) code.substring(0, scanLen) else code
 
         // 1. Numbers
-        for (match in NUMBER_REGEX.findAll(code)) {
+        for (match in NUMBER_REGEX.findAll(scanTarget)) {
             addStyle(
                 style = SpanStyle(color = palette.syntaxNumber),
                 start = match.range.first,
@@ -52,7 +53,7 @@ fun highlightCode(code: String, palette: IdeThemePalette): AnnotatedString {
         }
 
         // 2. Types
-        for (match in TYPE_REGEX.findAll(code)) {
+        for (match in TYPE_REGEX.findAll(scanTarget)) {
             addStyle(
                 style = SpanStyle(color = palette.syntaxType, fontWeight = FontWeight.Medium),
                 start = match.range.first,
@@ -61,7 +62,7 @@ fun highlightCode(code: String, palette: IdeThemePalette): AnnotatedString {
         }
 
         // 3. Function invocations
-        for (match in FUNCTION_CALL_REGEX.findAll(code)) {
+        for (match in FUNCTION_CALL_REGEX.findAll(scanTarget)) {
             val group = match.groups[1] ?: continue
             addStyle(
                 style = SpanStyle(color = palette.syntaxFunction),
@@ -71,7 +72,7 @@ fun highlightCode(code: String, palette: IdeThemePalette): AnnotatedString {
         }
 
         // 4. Language Keywords
-        for (match in KEYWORD_REGEX.findAll(code)) {
+        for (match in KEYWORD_REGEX.findAll(scanTarget)) {
             addStyle(
                 style = SpanStyle(color = palette.syntaxKeyword, fontWeight = FontWeight.Bold),
                 start = match.range.first,
@@ -79,22 +80,53 @@ fun highlightCode(code: String, palette: IdeThemePalette): AnnotatedString {
             )
         }
 
-        // 5. Strings
-        for (match in STRING_REGEX.findAll(code)) {
-            addStyle(
-                style = SpanStyle(color = palette.syntaxString),
-                start = match.range.first,
-                end = match.range.last + 1
-            )
-        }
-
-        // 6. Line Comments (override interior tokens)
-        for (match in COMMENT_REGEX.findAll(code)) {
-            addStyle(
-                style = SpanStyle(color = palette.syntaxComment),
-                start = match.range.first,
-                end = match.range.last + 1
-            )
+        // 5 & 6. Single-pass iterative scanner for strings and line comments
+        // Eliminates both exponential backtracking and Java Pattern StackOverflowError on long escaped strings.
+        var i = 0
+        while (i < scanLen) {
+            val ch = scanTarget[i]
+            if (ch == '"' || ch == '\'') {
+                val quote = ch
+                val start = i
+                i++
+                var closed = false
+                while (i < scanLen) {
+                    val c = scanTarget[i]
+                    if (c == '\\') {
+                        i += 2
+                        continue
+                    }
+                    if (c == '\n') {
+                        break
+                    }
+                    if (c == quote) {
+                        i++
+                        closed = true
+                        break
+                    }
+                    i++
+                }
+                if (closed) {
+                    addStyle(
+                        style = SpanStyle(color = palette.syntaxString),
+                        start = start,
+                        end = i
+                    )
+                }
+            } else if ((ch == '/' && i + 1 < scanLen && scanTarget[i + 1] == '/') || ch == '#') {
+                val start = i
+                i += if (ch == '/') 2 else 1
+                while (i < scanLen && scanTarget[i] != '\n') {
+                    i++
+                }
+                addStyle(
+                    style = SpanStyle(color = palette.syntaxComment),
+                    start = start,
+                    end = i
+                )
+            } else {
+                i++
+            }
         }
     }
 }

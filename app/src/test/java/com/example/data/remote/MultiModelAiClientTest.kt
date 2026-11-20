@@ -40,20 +40,23 @@ class MultiModelAiClientTest {
     }
 
     @Test
-    fun `google sso user sees all active google ai studio models`() {
+    fun `google sso user sees only gemini 3_8 flash and gemini 4 models`() {
         val models = MultiModelAiClient.getAvailableModels(isGoogleSsoSignedIn = true)
         assertEquals(MultiModelAiClient.firebaseSsoModels.size, models.size)
+        assertEquals(4, models.size)
         assertTrue(models.all { it.vendor == AiVendorGroup.GOOGLE_SSO })
         val modelIds = models.map { it.modelId }.toSet()
+        assertTrue(modelIds.contains("gemini-carbon"))
         assertTrue(modelIds.contains("gemini-4-argon"))
         assertTrue(modelIds.contains("gemini-4-hydrogen"))
         assertTrue(modelIds.contains("gemini-3.8-flash"))
-        assertTrue(modelIds.contains("gemini-3.5-flash-lite"))
-        assertTrue(modelIds.contains("gemini-3.1-pro-preview"))
-        assertTrue(modelIds.contains("gemini-3-flash-preview"))
-        assertTrue(modelIds.contains("gemini-3.1-flash-lite-preview"))
-        assertTrue(modelIds.contains("gemini-2.5-flash"))
-        assertTrue(modelIds.contains("gemini-2.5-flash-lite"))
+        // Older Google models (< 3.8) must not appear in SSO
+        assertFalse(modelIds.contains("gemini-3.5-flash-lite"))
+        assertFalse(modelIds.contains("gemini-3.1-pro-preview"))
+        assertFalse(modelIds.contains("gemini-3-flash-preview"))
+        assertFalse(modelIds.contains("gemini-3.1-flash-lite-preview"))
+        assertFalse(modelIds.contains("gemini-2.5-flash"))
+        assertFalse(modelIds.contains("gemini-2.5-flash-lite"))
     }
 
     @Test
@@ -118,7 +121,7 @@ class MultiModelAiClientTest {
 
     @Test
     fun `verified google api key models prioritize before firebase sso models`() = runTest {
-        val googleJson = """[{"id":"google_api:gemini-2.5-flash","displayName":"Gemini 2.5 Flash","providerName":"Google AI Studio (Verified Key)","modelId":"gemini-2.5-flash","badge":"2.5 Flash","description":"Direct REST","supportsThinkingLevels":true,"systemPersona":"Gemini"}]"""
+        val googleJson = """[{"id":"google_api:gemini-4-argon","displayName":"Gemini 4 Argon","providerName":"Google AI Studio (Verified Key)","modelId":"gemini-4-argon","badge":"4 Argon","description":"Direct REST","supportsThinkingLevels":true,"systemPersona":"Gemini"},{"id":"google_api:gemini-3.8-flash","displayName":"Gemini 3.8 Flash","providerName":"Google AI Studio (Verified Key)","modelId":"gemini-3.8-flash","badge":"3.8 Flash","description":"Direct REST","supportsThinkingLevels":true,"systemPersona":"Gemini"}]"""
         ApiKeysDataStore.saveGoogleCredentials(context, "AIzaTestVerifiedKey", googleJson)
 
         MultiModelAiClient.loadSavedKeys(context)
@@ -126,7 +129,8 @@ class MultiModelAiClientTest {
         val models = MultiModelAiClient.getAvailableModels(isGoogleSsoSignedIn = true)
         assertTrue(MultiModelAiClient.hasGoogleApiKey())
         assertEquals(AiVendorGroup.GOOGLE_API, models.first().vendor)
-        assertEquals("gemini-2.5-flash", models.first().modelId)
+        assertTrue(models.any { it.vendor == AiVendorGroup.GOOGLE_API && it.modelId == "gemini-4-argon" })
+        assertTrue(models.any { it.vendor == AiVendorGroup.GOOGLE_API && it.modelId == "gemini-3.8-flash" })
     }
 
     @Test
@@ -166,41 +170,62 @@ class MultiModelAiClientTest {
     }
 
     @Test
-    fun `saved google models filter out retired 2_5 pro and legacy models and keep only active models`() = runTest {
-        val staleOrderedJson = """[
-            {"id":"google_api:gemini-2.5-pro","displayName":"Gemini 2.5 Pro","providerName":"Google AI Studio","modelId":"gemini-2.5-pro","badge":"2.5 Pro","description":"Retired","supportsThinkingLevels":true,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-2.0-flash","displayName":"Gemini 2.0 Flash","providerName":"Google AI Studio","modelId":"gemini-2.0-flash","badge":"2.0 Flash","description":"Retired","supportsThinkingLevels":false,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-2.5-flash-preview-04-17","displayName":"Gemini 2.5 Flash Preview 04-17","providerName":"Google AI Studio","modelId":"gemini-2.5-flash-preview-04-17","badge":"2.5 Flash","description":"Old snapshot","supportsThinkingLevels":true,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-flash-latest","displayName":"Gemini Flash Latest","providerName":"Google AI Studio","modelId":"gemini-flash-latest","badge":"Flash Latest","description":"Alias","supportsThinkingLevels":true,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-2.5-flash","displayName":"Gemini 2.5 Flash","providerName":"Google AI Studio","modelId":"gemini-2.5-flash","badge":"2.5 Flash","description":"Fast","supportsThinkingLevels":true,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-3.1-pro-preview","displayName":"Gemini 3.1 Pro Preview","providerName":"Google AI Studio","modelId":"gemini-3.1-pro-preview","badge":"Gemini 3.1 Pr","description":"Pro","supportsThinkingLevels":true,"systemPersona":"Gemini"},
-            {"id":"google_api:gemini-3-flash-preview","displayName":"Gemini 3 Flash Preview","providerName":"Google AI Studio","modelId":"gemini-3-flash-preview","badge":"Gemini 3 Flas","description":"Flash","supportsThinkingLevels":true,"systemPersona":"Gemini"}
+    fun `saved google models filter out legacy models below 3_8 flash and keep only 3_8 flash and gemini 4+`() = runTest {
+        val mixedSavedJson = """[
+            {"id":"google_api:gemini-2.5-pro","displayName":"Gemini 2.5 Pro","providerName":"Google AI Studio","modelId":"gemini-2.5-pro","badge":"2.5 Pro","description":"Legacy","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-2.0-flash","displayName":"Gemini 2.0 Flash","providerName":"Google AI Studio","modelId":"gemini-2.0-flash","badge":"2.0 Flash","description":"Legacy","supportsThinkingLevels":false,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-2.5-flash","displayName":"Gemini 2.5 Flash","providerName":"Google AI Studio","modelId":"gemini-2.5-flash","badge":"2.5 Flash","description":"Legacy","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-3-flash-preview","displayName":"Gemini 3 Flash Preview","providerName":"Google AI Studio","modelId":"gemini-3-flash-preview","badge":"3 Flash","description":"Legacy","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-3.1-pro-preview","displayName":"Gemini 3.1 Pro Preview","providerName":"Google AI Studio","modelId":"gemini-3.1-pro-preview","badge":"3.1 Pro","description":"Legacy","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-3.5-flash-lite","displayName":"Gemini 3.5 Flash-Lite","providerName":"Google AI Studio","modelId":"gemini-3.5-flash-lite","badge":"3.5 Lite","description":"Legacy","supportsThinkingLevels":false,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-3.8-flash","displayName":"Gemini 3.8 Flash","providerName":"Google AI Studio","modelId":"gemini-3.8-flash","badge":"Gemini 3.8 Fl","description":"Modern","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen","providerName":"Google AI Studio","modelId":"gemini-4-hydrogen","badge":"Gemini 4 Hydr","description":"Modern","supportsThinkingLevels":true,"systemPersona":"Gemini"},
+            {"id":"google_api:gemini-4-argon","displayName":"Gemini 4 Argon","providerName":"Google AI Studio","modelId":"gemini-4-argon","badge":"Gemini 4 Argo","description":"Modern","supportsThinkingLevels":true,"systemPersona":"Gemini"}
         ]"""
-        ApiKeysDataStore.saveGoogleCredentials(context, "AIzaTestResortedKey", staleOrderedJson)
+        ApiKeysDataStore.saveGoogleCredentials(context, "AIzaTestResortedKey", mixedSavedJson)
 
         MultiModelAiClient.loadSavedKeys(context)
 
         val googleModels = MultiModelAiClient.runtimeGoogleModels
         assertEquals(3, googleModels.size)
-        assertEquals("gemini-3-flash-preview", googleModels[0].modelId)
-        assertEquals("3 Flash", googleModels[0].badge)
-        assertEquals("gemini-3.1-pro-preview", googleModels[1].modelId)
-        assertEquals("3.1 Pro", googleModels[1].badge)
-        assertEquals("gemini-2.5-flash", googleModels[2].modelId)
+        assertEquals("gemini-4-argon", googleModels[0].modelId)
+        assertEquals("4 Argon", googleModels[0].badge)
+        assertEquals("gemini-4-hydrogen", googleModels[1].modelId)
+        assertEquals("4 Hydrogen", googleModels[1].badge)
+        assertEquals("gemini-3.8-flash", googleModels[2].modelId)
+        assertEquals("3.8 Flash", googleModels[2].badge)
+        assertFalse(googleModels.any { it.modelId == "gemini-3.5-flash-lite" })
+        assertFalse(googleModels.any { it.modelId == "gemini-3.1-pro-preview" })
+        assertFalse(googleModels.any { it.modelId == "gemini-3-flash-preview" })
+        assertFalse(googleModels.any { it.modelId == "gemini-2.5-flash" })
         assertFalse(googleModels.any { it.modelId == "gemini-2.5-pro" })
         assertFalse(googleModels.any { it.modelId == "gemini-2.0-flash" })
     }
 
     @Test
-    fun `active model filters reject retired google and anthropic models`() {
-        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-3-flash-preview"))
-        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.1-pro-preview"))
-        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-flash"))
-        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-flash-lite"))
+    fun `active model filters accept only gemini 3_8+ and gemini 4+ and reject older google models`() {
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.8-flash"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.8-pro"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.9-flash"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-argon"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-hydrogen"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-neon"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-flash"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4.5-pro"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-5-flash"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-carbon"))
+
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.5-flash-lite"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.1-pro-preview"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.1-flash-lite-preview"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-3-flash-preview"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-flash"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-flash-lite"))
         assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-pro"))
         assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.0-flash-exp"))
         assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-1.5-pro-002"))
-        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-flash-preview-05-20"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-3.8-flash-05-20"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-imagen"))
         assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-pro-latest"))
 
         assertTrue(MultiModelAiClient.isActiveModernAnthropicModel("claude-sonnet-4-6"))
@@ -526,7 +551,7 @@ class MultiModelAiClientTest {
     @Test
     fun `retargetSystemInstruction updates model identity cleanly on failover`() {
         val argon = MultiModelAiClient.firebaseSsoModels.first { it.modelId == "gemini-4-argon" }
-        val flash25 = MultiModelAiClient.firebaseSsoModels.first { it.modelId == "gemini-2.5-flash" }
+        val flash38 = MultiModelAiClient.firebaseSsoModels.first { it.modelId == "gemini-3.8-flash" }
 
         val originalPrompt = WorkspaceAgentProtocol.buildFastChatSystemInstruction(
             provider = argon,
@@ -536,11 +561,11 @@ class MultiModelAiClientTest {
         val retargeted = WorkspaceAgentProtocol.retargetSystemInstruction(
             baseInstruction = originalPrompt,
             requestedProvider = argon,
-            actualProvider = flash25
+            actualProvider = flash38
         )
 
-        assertTrue(retargeted.contains("Gemini 2.5 Flash"))
-        assertTrue(retargeted.contains("gemini-2.5-flash"))
+        assertTrue(retargeted.contains("Gemini 3.8 Flash"))
+        assertTrue(retargeted.contains("gemini-3.8-flash"))
         assertTrue(retargeted.contains("IMPORTANT IDENTITY NOTE"))
         assertFalse(retargeted.startsWith("You are Gemini 4 Argon"))
     }
@@ -828,5 +853,104 @@ class MultiModelAiClientTest {
         val scanResults = SecurityAuditEngine.runTargetsScan(listOf("workspace"), largeFiles)
         assertEquals(1, scanResults.size)
         assertTrue(scanResults.first().findings.any { it.category.contains("CWE-79") })
+    }
+
+    @Test
+    fun `gemini carbon model is accepted prioritized configured and routed across v1alpha and v1beta endpoints`() = runTest {
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-carbon"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-4-carbon"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-carbon-preview"))
+        assertTrue(MultiModelAiClient.isActiveModernGoogleModel("gemini-carbon-exp"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.5-pro"))
+        assertFalse(MultiModelAiClient.isActiveModernGoogleModel("gemini-2.0-flash-exp"))
+
+        assertEquals("Carbon", MultiModelAiClient.shortenModelBadge("Gemini Carbon", "gemini-carbon"))
+        assertEquals("4 Carbon", MultiModelAiClient.shortenModelBadge("Gemini 4 Carbon", "gemini-4-carbon"))
+        assertTrue(MultiModelAiClient.googleModelPriority("gemini-carbon") >= 115)
+
+        val carbonCfg = MultiModelAiClient.buildGoogleThinkingConfigJson(
+            modelId = "gemini-carbon",
+            thinkingLevel = AiThinkingLevel.LOW,
+            allowExtendedThinking = true
+        )
+        assertNotNull(carbonCfg)
+        assertEquals("low", carbonCfg!!.getString("thinkingLevel"))
+
+        val specs = MultiModelAiClient.buildGoogleRestEndpointSpecs(
+            modelId = "gemini-carbon",
+            encodedApiKey = "AIzaUnitTestKey"
+        )
+        assertTrue(specs.any { it.apiVersion == "v1alpha" && it.modelId == "gemini-carbon" && it.streamUrl.contains("/v1alpha/models/gemini-carbon:streamGenerateContent") })
+        assertTrue(specs.any { it.apiVersion == "v1beta" && it.modelId == "gemini-carbon" && it.streamUrl.contains("/v1beta/models/gemini-carbon:streamGenerateContent") })
+        assertTrue(specs.any { it.modelId == "gemini-4-carbon" && it.unaryUrl.contains("/models/gemini-4-carbon:generateContent") })
+
+        // Even when legacy saved Google models JSON only held older (<3.8) models, loadSavedKeys upgrades cleanly to 3.8 Flash & Gemini 4+
+        val legacySavedJson = """[{"id":"google_api:gemini-2.5-flash","displayName":"Gemini 2.5 Flash","providerName":"Google AI Studio (Verified Key)","modelId":"gemini-2.5-flash","badge":"2.5 Flash","description":"Direct REST","supportsThinkingLevels":true,"systemPersona":"Gemini"}]"""
+        ApiKeysDataStore.saveGoogleCredentials(context, "AIzaUnitTestKey", legacySavedJson)
+        MultiModelAiClient.loadSavedKeys(context)
+
+        val apiModels = MultiModelAiClient.getAvailableModels(isGoogleSsoSignedIn = false)
+        assertTrue(apiModels.any { it.vendor == AiVendorGroup.GOOGLE_API && it.modelId == "gemini-carbon" })
+        assertTrue(apiModels.any { it.vendor == AiVendorGroup.GOOGLE_API && it.modelId == "gemini-3.8-flash" })
+        assertTrue(apiModels.any { it.vendor == AiVendorGroup.GOOGLE_API && it.modelId == "gemini-4-argon" })
+        assertFalse(apiModels.any { it.modelId == "gemini-2.5-flash" })
+        val ssoModels = MultiModelAiClient.getAvailableModels(isGoogleSsoSignedIn = true)
+        assertTrue(ssoModels.any { it.vendor == AiVendorGroup.GOOGLE_SSO && it.modelId == "gemini-carbon" })
+        assertFalse(ssoModels.any { it.modelId == "gemini-2.5-flash" })
+    }
+
+    @Test
+    fun `gemini latency optimizations enforce transient cooldown cache lean thinking budgets and bounded prompts`() {
+        MultiModelAiClient.resetSessionRoutingCache()
+        assertFalse(MultiModelAiClient.isModelInTransientCooldown("gemini-4-argon"))
+
+        MultiModelAiClient.markModelTransientlyOverloaded("models/gemini-4-argon")
+        assertTrue(MultiModelAiClient.isModelInTransientCooldown("gemini-4-argon"))
+
+        MultiModelAiClient.resetSessionRoutingCache()
+        assertFalse(MultiModelAiClient.isModelInTransientCooldown("gemini-4-argon"))
+
+        val mediumFlashCfg = MultiModelAiClient.buildGoogleThinkingConfigJson(
+            modelId = "gemini-3.8-flash",
+            thinkingLevel = AiThinkingLevel.MEDIUM,
+            allowExtendedThinking = true
+        )
+        assertNotNull(mediumFlashCfg)
+        assertEquals(512, mediumFlashCfg!!.getInt("thinkingBudget"))
+
+        val mediumFlagshipCfg = MultiModelAiClient.buildGoogleThinkingConfigJson(
+            modelId = "gemini-4-argon",
+            thinkingLevel = AiThinkingLevel.MEDIUM,
+            allowExtendedThinking = true
+        )
+        assertNotNull(mediumFlagshipCfg)
+        assertEquals(1024, mediumFlagshipCfg!!.getInt("thinkingBudget"))
+
+        val largeHistory = (1..24).map { idx ->
+            AiChatHistoryEntry(
+                role = if (idx % 2 == 1) "user" else "assistant",
+                content = "Turn $idx " + "x".repeat(900)
+            )
+        }
+        val compacted = MultiModelAiClient.normalizeConversationHistory(largeHistory)
+        assertTrue(compacted.size <= 14)
+        assertTrue(compacted.sumOf { it.content.length } <= 14_000)
+
+        val manyFiles = (1..60).map { i ->
+            CodeFile(id = "f$i", path = "src/File$i.kt", name = "File$i.kt", content = "val x = $i")
+        }
+        val oversizedBuffer = "val line = 1\n".repeat(600)
+        val snapshot = WorkspaceAgentProtocol.buildSnapshot(
+            projects = listOf(Project(id = "p1", name = "FastStudio")),
+            selectedProject = Project(id = "p1", name = "FastStudio"),
+            files = manyFiles,
+            activeFile = manyFiles.first(),
+            activeBuffer = oversizedBuffer,
+            problems = emptyList()
+        )
+        val formattedCtx = WorkspaceAgentProtocol.formatWorkspaceContextForPrompt(snapshot)
+        assertTrue(formattedCtx.contains("... and 15 more workspace files"))
+        assertFalse(formattedCtx.contains("src/File60.kt"))
+        assertTrue(formattedCtx.length < 6_500)
     }
 }

@@ -22,10 +22,14 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -235,11 +239,37 @@ class MultiModelAiClient {
 
         private val unavailableFirebaseModels = ConcurrentHashMap.newKeySet<String>()
         private val unavailableRestModels = ConcurrentHashMap.newKeySet<String>()
+        private val v1AlphaRestModels = ConcurrentHashMap.newKeySet<String>()
+        private val preferredRestApiVersion = ConcurrentHashMap<String, String>()
+        private val resolvedCarbonEndpointCache = ConcurrentHashMap<String, Pair<String, String>>()
+        private val transientlyOverloadedModels = ConcurrentHashMap<String, Long>()
+        private const val TRANSIENT_OVERLOAD_COOLDOWN_MS = 45_000L
+
+        fun markModelTransientlyOverloaded(modelId: String) {
+            val clean = modelId.trim().removePrefix("models/").lowercase()
+            if (clean.isNotEmpty()) {
+                transientlyOverloadedModels[clean] = System.currentTimeMillis() + TRANSIENT_OVERLOAD_COOLDOWN_MS
+            }
+        }
+
+        fun isModelInTransientCooldown(modelId: String): Boolean {
+            val clean = modelId.trim().removePrefix("models/").lowercase()
+            val expiresAt = transientlyOverloadedModels[clean] ?: return false
+            return if (System.currentTimeMillis() < expiresAt) {
+                true
+            } else {
+                transientlyOverloadedModels.remove(clean, expiresAt)
+                false
+            }
+        }
 
         fun resetSessionRoutingCache() {
             firebaseAppCheckRejectedInSession = false
             unavailableFirebaseModels.clear()
             unavailableRestModels.clear()
+            preferredRestApiVersion.clear()
+            resolvedCarbonEndpointCache.clear()
+            transientlyOverloadedModels.clear()
         }
 
         fun resetFirebaseAppCheckSessionCache() {
@@ -247,7 +277,144 @@ class MultiModelAiClient {
             unavailableFirebaseModels.clear()
         }
 
+        data class GoogleRestEndpointSpec(
+            val apiVersion: String,
+            val modelId: String,
+            val streamUrl: String,
+            val unaryUrl: String
+        )
+
+        fun buildGoogleRestEndpointSpecs(
+            modelId: String,
+            encodedApiKey: String
+        ): List<GoogleRestEndpointSpec> {
+            val cleanId = modelId.trim().removePrefix("models/")
+            val lower = cleanId.lowercase()
+            val specs = mutableListOf<GoogleRestEndpointSpec>()
+            val seen = mutableSetOf<String>()
+
+            fun addSpec(version: String, targetModel: String) {
+                val key = "$version|${targetModel.lowercase()}"
+                if (seen.add(key)) {
+                    specs += GoogleRestEndpointSpec(
+                        apiVersion = version,
+                        modelId = targetModel,
+                        streamUrl = "https://generativelanguage.googleapis.com/$version/models/$targetModel:streamGenerateContent?alt=sse&key=$encodedApiKey",
+                        unaryUrl = "https://generativelanguage.googleapis.com/$version/models/$targetModel:generateContent?key=$encodedApiKey"
+                    )
+                }
+            }
+
+            resolvedCarbonEndpointCache[lower]?.let { (cachedVer, cachedId) ->
+                addSpec(cachedVer, cachedId)
+            }
+            preferredRestApiVersion[lower]?.let { cachedVer ->
+                addSpec(cachedVer, cleanId)
+            }
+
+            if (lower.contains("carbon")) {
+                val carbonAliases = listOf(
+                    cleanId,
+                    "gemini-carbon",
+                    "gemini-4-carbon",
+                    "gemini-carbon-preview",
+                    "gemini-carbon-exp"
+                ).distinct()
+                val versionOrder = if (v1AlphaRestModels.contains(lower)) {
+                    listOf("v1alpha", "v1beta")
+                } else {
+                    listOf("v1alpha", "v1beta")
+                }
+                // Try exact requested ID across v1alpha and v1beta first, then Carbon aliases
+                for (ver in versionOrder) {
+                    addSpec(ver, cleanId)
+                }
+                for (alias in carbonAliases) {
+                    for (ver in versionOrder) {
+                        addSpec(ver, alias)
+                    }
+                }
+            } else if (v1AlphaRestModels.contains(lower)) {
+                addSpec("v1alpha", cleanId)
+                addSpec("v1beta", cleanId)
+            } else {
+                addSpec("v1beta", cleanId)
+                addSpec("v1alpha", cleanId)
+            }
+            return specs
+        }
+
+        private fun createGoogleApiCarbonModel(
+            modelId: String = "gemini-carbon",
+            displayName: String = "Gemini Carbon",
+            providerLabel: String = "Google AI Studio (Carbon Endpoint)"
+        ): AiProviderModel {
+            return AiProviderModel(
+                id = "google_api:$modelId",
+                vendor = AiVendorGroup.GOOGLE_API,
+                displayName = displayName,
+                providerName = providerLabel,
+                modelId = modelId,
+                badge = shortenModelBadge(displayName, modelId),
+                description = "Next-gen Gemini Carbon REST endpoint ($modelId via v1alpha/v1beta)",
+                supportsThinkingLevels = true,
+                systemPersona = "You are $displayName ($modelId) inside Visual Studio Code. Reply naturally in the user's language for conversation and output clean runnable code for coding tasks."
+            )
+        }
+
+        private fun modernDefaultGoogleApiModels(
+            providerLabel: String = "Google AI Studio (Verified Key)"
+        ): List<AiProviderModel> {
+            return listOf(
+                createGoogleApiCarbonModel(providerLabel = providerLabel),
+                AiProviderModel(
+                    id = "google_api:gemini-4-argon",
+                    vendor = AiVendorGroup.GOOGLE_API,
+                    displayName = "Gemini 4 Argon",
+                    providerName = providerLabel,
+                    modelId = "gemini-4-argon",
+                    badge = "4 Argon",
+                    description = "Flagship Gemini 4 deep reasoning & architecture ($providerLabel)",
+                    supportsThinkingLevels = true,
+                    systemPersona = "You are Gemini 4 Argon (gemini-4-argon) inside Visual Studio Code. Perform deep architectural reasoning and write production-grade code."
+                ),
+                AiProviderModel(
+                    id = "google_api:gemini-4-hydrogen",
+                    vendor = AiVendorGroup.GOOGLE_API,
+                    displayName = "Gemini 4 Hydrogen",
+                    providerName = providerLabel,
+                    modelId = "gemini-4-hydrogen",
+                    badge = "4 Hydrogen",
+                    description = "Next-gen Gemini 4 multimodal & full-workspace coding ($providerLabel)",
+                    supportsThinkingLevels = true,
+                    systemPersona = "You are Gemini 4 Hydrogen (gemini-4-hydrogen) inside Visual Studio Code. Reply naturally in the user's language for chat, and write complete, runnable code for coding tasks."
+                ),
+                AiProviderModel(
+                    id = "google_api:gemini-3.8-flash",
+                    vendor = AiVendorGroup.GOOGLE_API,
+                    displayName = "Gemini 3.8 Flash",
+                    providerName = providerLabel,
+                    modelId = "gemini-3.8-flash",
+                    badge = "3.8 Flash",
+                    description = "Fast frontier Gemini 3.8 Flash streaming coding & chat ($providerLabel)",
+                    supportsThinkingLevels = true,
+                    systemPersona = "You are Gemini 3.8 Flash (gemini-3.8-flash) inside Visual Studio Code. Reply naturally in the user's language for chat, and write complete, runnable code for coding tasks."
+                )
+            )
+        }
+
         val firebaseSsoModels: List<AiProviderModel> = listOf(
+            AiProviderModel(
+                id = "google_sso:gemini-carbon",
+                vendor = AiVendorGroup.GOOGLE_SSO,
+                displayName = "Gemini Carbon",
+                providerName = "Google SSO (AI Studio / Firebase)",
+                modelId = "gemini-carbon",
+                badge = "Carbon",
+                description = "Next-gen Gemini Carbon reasoning & coding model (API Key / Subscription)",
+                supportsThinkingLevels = true,
+                systemPersona = "You are Gemini Carbon inside Visual Studio Code. Perform deep reasoning and write clean, production-grade code."
+            ),
             AiProviderModel(
                 id = "google_sso:gemini-4-argon",
                 vendor = AiVendorGroup.GOOGLE_SSO,
@@ -255,7 +422,7 @@ class MultiModelAiClient {
                 providerName = "Google SSO (AI Studio / Firebase)",
                 modelId = "gemini-4-argon",
                 badge = "4 Argon",
-                description = "Flagship deep reasoning & complex software architecture (Subscription / Blaze)",
+                description = "Flagship Gemini 4 deep reasoning & complex software architecture",
                 supportsThinkingLevels = true,
                 systemPersona = "You are Gemini 4 Argon inside Visual Studio Code. Perform deep architectural reasoning and write production-grade code."
             ),
@@ -266,7 +433,7 @@ class MultiModelAiClient {
                 providerName = "Google SSO (AI Studio / Firebase)",
                 modelId = "gemini-4-hydrogen",
                 badge = "4 Hydrogen",
-                description = "Next-gen flagship multimodal & full-workspace coding model (Subscription / Blaze)",
+                description = "Next-gen Gemini 4 multimodal & full-workspace coding model",
                 supportsThinkingLevels = true,
                 systemPersona = "You are Gemini 4 Hydrogen inside Visual Studio Code. Reply naturally in the user's language for chat, and write complete, runnable code for coding tasks."
             ),
@@ -280,76 +447,10 @@ class MultiModelAiClient {
                 description = "Google SSO default frontier streaming coding & chat model",
                 supportsThinkingLevels = true,
                 systemPersona = "You are Gemini 3.8 Flash inside Visual Studio Code. Reply naturally in the user's language for chat, and write complete, runnable code for coding tasks."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-3.5-flash-lite",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 3.5 Flash-Lite",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-3.5-flash-lite",
-                badge = "3.5 Lite",
-                description = "Ultra-fast low-latency Gemini coding & inline edits",
-                supportsThinkingLevels = false,
-                systemPersona = "You are Gemini 3.5 Flash-Lite inside Visual Studio Code. Be fast, clear, and write clean executable code."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-3.1-pro-preview",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 3.1 Pro Preview",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-3.1-pro-preview",
-                badge = "3.1 Pro",
-                description = "Google AI Studio Pro reasoning & multi-file refactoring via SSO",
-                supportsThinkingLevels = true,
-                systemPersona = "You are Gemini 3.1 Pro Preview inside Visual Studio Code. Perform deep reasoning and write clean, complete code."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-3-flash-preview",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 3 Flash Preview",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-3-flash-preview",
-                badge = "3 Flash",
-                description = "Google AI Studio high-speed multimodal & workspace agent via SSO",
-                supportsThinkingLevels = true,
-                systemPersona = "You are Gemini 3 Flash Preview inside Visual Studio Code. Reply naturally in the user's language and write clean runnable code."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-3.1-flash-lite-preview",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 3.1 Flash-Lite Preview",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-3.1-flash-lite-preview",
-                badge = "3.1 Lite",
-                description = "Google AI Studio high-throughput lightweight model via SSO",
-                supportsThinkingLevels = false,
-                systemPersona = "You are Gemini 3.1 Flash-Lite Preview inside Visual Studio Code. Be concise and write runnable code."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-2.5-flash",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 2.5 Flash",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-2.5-flash",
-                badge = "2.5 Flash",
-                description = "High-availability GA production coding & multimodal model via SSO",
-                supportsThinkingLevels = true,
-                systemPersona = "You are Gemini 2.5 Flash inside Visual Studio Code. Reply naturally in the user's language and write complete runnable code."
-            ),
-            AiProviderModel(
-                id = "google_sso:gemini-2.5-flash-lite",
-                vendor = AiVendorGroup.GOOGLE_SSO,
-                displayName = "Gemini 2.5 Flash-Lite",
-                providerName = "Google SSO (AI Studio / Firebase)",
-                modelId = "gemini-2.5-flash-lite",
-                badge = "2.5 Lite",
-                description = "Ultra-reliable GA low-latency model via SSO",
-                supportsThinkingLevels = false,
-                systemPersona = "You are Gemini 2.5 Flash-Lite inside Visual Studio Code. Be fast, helpful, and write clean code."
             )
         )
 
-        suspend fun loadSavedKeys(context: Context) {
+        suspend fun loadSavedKeys(context: Context): com.example.data.local.StoredAiCredentials = withContext(Dispatchers.IO) {
             resetSessionRoutingCache()
             val creds = ApiKeysDataStore.readCredentials(context)
             runtimeAppLanguage = creds.appLanguage
@@ -394,6 +495,7 @@ class MultiModelAiClient {
                 runtimeDeepSeekApiKey = ""
                 runtimeDeepSeekModels = emptyList()
             }
+            creds
         }
 
         suspend fun setAppLanguage(context: Context, languageCode: String) {
@@ -421,13 +523,19 @@ class MultiModelAiClient {
                 list += runtimeDeepSeekModels
             }
             if (hasGoogleApiKey()) {
-                list += runtimeGoogleModels
+                val activeApiModels = filterAndPrioritizeGoogleModels(runtimeGoogleModels).toMutableList()
+                if (activeApiModels.none { it.modelId.contains("carbon", ignoreCase = true) }) {
+                    activeApiModels += createGoogleApiCarbonModel()
+                }
+                list += filterAndPrioritizeGoogleModels(activeApiModels)
             }
             if (isGoogleSsoSignedIn) {
                 val ssoList = firebaseSsoModels.toMutableList()
-                // Also expose any additional Google AI Studio models discovered for the user's subscription under SSO
+                // Also expose any additional >=3.8 / Gemini 4+ Google AI Studio models discovered for the user's account
                 for (googleModel in runtimeGoogleModels) {
-                    if (ssoList.none { it.modelId.equals(googleModel.modelId, ignoreCase = true) }) {
+                    if (isActiveModernGoogleModel(googleModel.modelId) &&
+                        ssoList.none { it.modelId.equals(googleModel.modelId, ignoreCase = true) }
+                    ) {
                         ssoList += googleModel.copy(
                             id = "google_sso:${googleModel.modelId}",
                             vendor = AiVendorGroup.GOOGLE_SSO,
@@ -435,7 +543,7 @@ class MultiModelAiClient {
                         )
                     }
                 }
-                list += ssoList
+                list += filterAndPrioritizeGoogleModels(ssoList)
             }
             return list
         }
@@ -491,6 +599,10 @@ class MultiModelAiClient {
             runtimeGoogleApiKey = ""
             runtimeGoogleModels = emptyList()
             unavailableRestModels.clear()
+            v1AlphaRestModels.clear()
+            preferredRestApiVersion.clear()
+            resolvedCarbonEndpointCache.clear()
+            transientlyOverloadedModels.clear()
             ApiKeysDataStore.clearGoogleCredentials(context)
         }
 
@@ -1105,31 +1217,41 @@ class MultiModelAiClient {
         }
 
         /**
-         * Strictly checks whether a Google Gemini model ID represents a current, actively supported
-         * text/code generation model and filters out retired/legacy/experimental/dated models
-         * (such as gemini-1.0, gemini-1.5, gemini-2.0, retired gemini-2.5-pro, dated preview snapshots,
-         * -exp, -latest aliases, -001/-002, and customtools).
+         * Strictly checks whether a Google Gemini model ID is Gemini 3.8+ (starting from
+         * gemini-3.8-flash) or Gemini 4+ / Carbon codename models, filtering out all legacy
+         * generations (gemini-1.x, gemini-2.x, gemini-2.5-*, gemini-3-flash, gemini-3.0,
+         * gemini-3.1, gemini-3.5, dated snapshots, -exp, -latest aliases, and non-text models).
          */
         fun isActiveModernGoogleModel(modelId: String): Boolean {
             val lower = modelId.trim().removePrefix("models/").lowercase()
             if (!lower.startsWith("gemini-")) return false
 
-            val isModernGeneration = lower.startsWith("gemini-2.5-") ||
-                lower.startsWith("gemini-3") ||
-                lower.startsWith("gemini-4")
-            if (!isModernGeneration) return false
+            val nonTextModalities = listOf(
+                "embedding", "tts", "imagen", "aqa", "robotics", "veo", "lyria",
+                "native-audio", "live", "computer-use", "deep-research", "-image",
+                "audio", "vision", "tuning"
+            )
+            if (nonTextModalities.any { lower.contains(it) }) return false
 
-            // For Gemini 2.5, Google retired gemini-2.5-pro for standard/new keys and superseded dated previews
-            // with the canonical GA models gemini-2.5-flash and gemini-2.5-flash-lite.
-            if (lower.startsWith("gemini-2.5-")) {
-                return lower == "gemini-2.5-flash" || lower == "gemini-2.5-flash-lite"
+            val isCodenameGeneration = lower.contains("carbon") ||
+                lower.contains("argon") ||
+                lower.contains("hydrogen") ||
+                lower.contains("neon")
+
+            val versionMatch = Regex("""^gemini-(\d+)(?:\.(\d+))?(?:-|$)""").find(lower)
+            val major = versionMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val minor = versionMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+
+            val isGemini38OrNewer = major != null && (major >= 4 || (major == 3 && minor >= 8))
+            if (!isCodenameGeneration && !isGemini38OrNewer) return false
+
+            // Codename models (carbon, argon, hydrogen, neon) may carry early preview/exp suffixes
+            if (isCodenameGeneration) {
+                return true
             }
 
             val excludedTokens = listOf(
-                "embedding", "tts", "imagen", "aqa", "robotics", "veo", "lyria",
-                "native-audio", "live", "computer-use", "deep-research", "-image",
-                "audio", "vision", "-exp", "customtools", "tuning", "-001", "-002",
-                "-latest", "-8b", "nano"
+                "-exp", "customtools", "-001", "-002", "-latest", "-8b", "nano"
             )
             if (excludedTokens.any { lower.contains(it) }) return false
 
@@ -1156,58 +1278,173 @@ class MultiModelAiClient {
             )
         }
 
+        private fun parseGoogleModelsPage(
+            rawBody: String,
+            apiVersion: String,
+            sink: MutableList<AiProviderModel>,
+            discoveredInV1Beta: MutableSet<String>
+        ): String? {
+            val json = JSONObject(rawBody)
+            val modelsArr = json.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until modelsArr.length()) {
+                val item = modelsArr.optJSONObject(i) ?: continue
+                val fullName = item.optString("name").trim()
+                val shortId = fullName.removePrefix("models/")
+                if (!isActiveModernGoogleModel(shortId)) continue
+
+                val methods = item.optJSONArray("supportedGenerationMethods")
+                var supportsGenerate = false
+                if (methods != null) {
+                    for (m in 0 until methods.length()) {
+                        if (methods.optString(m) == "generateContent") {
+                            supportsGenerate = true
+                            break
+                        }
+                    }
+                }
+                if (!supportsGenerate) continue
+
+                val lowerId = shortId.lowercase()
+                if (apiVersion == "v1beta") {
+                    discoveredInV1Beta.add(lowerId)
+                } else if (apiVersion == "v1alpha" && !discoveredInV1Beta.contains(lowerId)) {
+                    v1AlphaRestModels.add(lowerId)
+                    preferredRestApiVersion[lowerId] = "v1alpha"
+                }
+
+                val rawDisplayName = item.optString("displayName").trim().ifEmpty { formatModelDisplayName(shortId) }
+                val supportsThinking = supportsGoogleThinking(shortId)
+
+                sink += AiProviderModel(
+                    id = "google_api:$shortId",
+                    vendor = AiVendorGroup.GOOGLE_API,
+                    displayName = rawDisplayName,
+                    providerName = if (apiVersion == "v1alpha") {
+                        "Google AI Studio (v1alpha Endpoint)"
+                    } else {
+                        "Google AI Studio (Verified Key)"
+                    },
+                    modelId = shortId,
+                    badge = shortenModelBadge(rawDisplayName, shortId),
+                    description = "Active Gemini model ($shortId via $apiVersion)",
+                    supportsThinkingLevels = supportsThinking,
+                    systemPersona = "You are $rawDisplayName ($shortId) inside Visual Studio Code. Reply naturally in the user's language for conversation and output clean runnable code for coding tasks."
+                )
+            }
+            return json.optString("nextPageToken").trim().takeIf { it.isNotEmpty() }
+        }
+
+        private fun probeGoogleCarbonEndpoint(encodedKey: String): AiProviderModel? {
+            val probeBody = """{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"""
+            val candidates = listOf(
+                "v1alpha" to "gemini-carbon",
+                "v1beta" to "gemini-carbon",
+                "v1alpha" to "gemini-4-carbon",
+                "v1beta" to "gemini-4-carbon",
+                "v1alpha" to "gemini-carbon-preview"
+            )
+            for ((ver, candidateId) in candidates) {
+                val url = "https://generativelanguage.googleapis.com/$ver/models/$candidateId:countTokens?key=$encodedKey"
+                val (code, _) = runCatching {
+                    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 3_000
+                        readTimeout = 3_500
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    try {
+                        conn.outputStream.use { os ->
+                            os.write(probeBody.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
+                        conn.responseCode to ""
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrDefault(0 to "")
+                if (code in 200..299 || code == 429) {
+                    val lower = candidateId.lowercase()
+                    if (ver == "v1alpha") {
+                        v1AlphaRestModels.add(lower)
+                    }
+                    preferredRestApiVersion[lower] = ver
+                    resolvedCarbonEndpointCache[lower] = ver to candidateId
+                    resolvedCarbonEndpointCache["gemini-carbon"] = ver to candidateId
+                    val label = formatModelDisplayName(candidateId)
+                    return createGoogleApiCarbonModel(
+                        modelId = candidateId,
+                        displayName = label,
+                        providerLabel = "Google AI Studio ($ver Carbon Verified)"
+                    )
+                }
+            }
+            return null
+        }
+
         private fun verifyGoogleApiKeyLive(rawKey: String): Result<List<AiProviderModel>> {
             return runCatching {
                 val encodedKey = URLEncoder.encode(rawKey.trim(), "UTF-8")
-                val (statusCode, rawBody) = executeHttpGet(
-                    urlStr = "https://generativelanguage.googleapis.com/v1beta/models?key=$encodedKey",
-                    headers = mapOf("Accept" to "application/json")
-                )
-                if (statusCode !in 200..299) {
-                    val errMsg = parseJsonErrorMessage(rawBody) ?: rawBody.take(220)
-                    throw IllegalStateException("Google AI Studio Auth Failed (HTTP $statusCode): $errMsg")
+                val parsed = mutableListOf<AiProviderModel>()
+                val discoveredInV1Beta = mutableSetOf<String>()
+
+                // 1. Primary Google AI Studio v1beta discovery (paginated)
+                var pageToken: String? = null
+                var v1BetaSuccess = false
+                for (page in 0 until 3) {
+                    val pageQuery = pageToken?.let { "&pageToken=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+                    val (statusCode, rawBody) = executeHttpGet(
+                        urlStr = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$encodedKey$pageQuery",
+                        headers = mapOf("Accept" to "application/json")
+                    )
+                    if (statusCode !in 200..299) {
+                        if (page == 0) {
+                            val errMsg = parseJsonErrorMessage(rawBody) ?: rawBody.take(220)
+                            throw IllegalStateException("Google AI Studio Auth Failed (HTTP $statusCode): $errMsg")
+                        }
+                        break
+                    }
+                    v1BetaSuccess = true
+                    pageToken = parseGoogleModelsPage(rawBody, "v1beta", parsed, discoveredInV1Beta)
+                    if (pageToken == null) break
                 }
 
-                val json = JSONObject(rawBody)
-                val modelsArr = json.optJSONArray("models") ?: JSONArray()
-                val parsed = mutableListOf<AiProviderModel>()
-                for (i in 0 until modelsArr.length()) {
-                    val item = modelsArr.optJSONObject(i) ?: continue
-                    val fullName = item.optString("name").trim()
-                    val shortId = fullName.removePrefix("models/")
-                    if (!isActiveModernGoogleModel(shortId)) continue
+                // 2. Best-effort v1alpha discovery (early-access / codename endpoints like Gemini Carbon)
+                runCatching {
+                    val (alphaCode, alphaBody) = executeHttpGet(
+                        urlStr = "https://generativelanguage.googleapis.com/v1alpha/models?pageSize=200&key=$encodedKey",
+                        headers = mapOf("Accept" to "application/json")
+                    )
+                    if (alphaCode in 200..299) {
+                        parseGoogleModelsPage(alphaBody, "v1alpha", parsed, discoveredInV1Beta)
+                    }
+                }
 
-                    val methods = item.optJSONArray("supportedGenerationMethods")
-                    var supportsGenerate = false
-                    if (methods != null) {
-                        for (m in 0 until methods.length()) {
-                            if (methods.optString(m) == "generateContent") {
-                                supportsGenerate = true
-                                break
-                            }
+                // 3. Ensure Gemini Carbon & Gemini 3.8 Flash / Gemini 4+ endpoints are exposed for verified keys
+                val hasCarbonAlready = parsed.any { it.modelId.contains("carbon", ignoreCase = true) }
+                if (!hasCarbonAlready && v1BetaSuccess) {
+                    val probedCarbon = runCatching { probeGoogleCarbonEndpoint(encodedKey) }.getOrNull()
+                    parsed += (probedCarbon ?: createGoogleApiCarbonModel())
+                }
+
+                // If the account's live /models listing only returned older (<3.8) models that were filtered out,
+                // seed the modern Gemini 3.8 Flash & Gemini 4 family for the verified key.
+                val hasNumberedModernModel = parsed.any {
+                    val id = it.modelId.lowercase()
+                    id.startsWith("gemini-3.8") || id.startsWith("gemini-3.9") ||
+                        id.startsWith("gemini-4") || id.startsWith("gemini-5")
+                }
+                if (!hasNumberedModernModel && v1BetaSuccess) {
+                    modernDefaultGoogleApiModels().forEach { defaultModel ->
+                        if (parsed.none { it.modelId.equals(defaultModel.modelId, ignoreCase = true) }) {
+                            parsed += defaultModel
                         }
                     }
-                    if (!supportsGenerate) continue
-
-                    val rawDisplayName = item.optString("displayName").trim().ifEmpty { formatModelDisplayName(shortId) }
-                    val supportsThinking = supportsGoogleThinking(shortId)
-
-                    parsed += AiProviderModel(
-                        id = "google_api:$shortId",
-                        vendor = AiVendorGroup.GOOGLE_API,
-                        displayName = rawDisplayName,
-                        providerName = "Google AI Studio (Verified Key)",
-                        modelId = shortId,
-                        badge = shortenModelBadge(rawDisplayName, shortId),
-                        description = "Active Gemini model ($shortId)",
-                        supportsThinkingLevels = supportsThinking,
-                        systemPersona = "You are $rawDisplayName ($shortId) inside Visual Studio Code. Reply naturally in the user's language for conversation and output clean runnable code for coding tasks."
-                    )
                 }
 
                 val activeFiltered = filterAndPrioritizeGoogleModels(parsed)
                 if (activeFiltered.isEmpty()) {
-                    throw IllegalStateException("Google API key is valid but returned 0 active Gemini models.")
+                    throw IllegalStateException("Google API key is valid but returned 0 active Gemini 3.8+/4 models.")
                 }
                 activeFiltered
             }
@@ -1215,27 +1452,31 @@ class MultiModelAiClient {
 
         private fun supportsGoogleThinking(modelId: String): Boolean {
             val lower = modelId.lowercase()
-            return lower.startsWith("gemini-4") ||
-                lower.startsWith("gemini-3") ||
-                lower == "gemini-2.5-flash" ||
+            return lower.contains("carbon") ||
+                lower.contains("argon") ||
+                lower.contains("hydrogen") ||
+                lower.contains("neon") ||
+                lower.startsWith("gemini-5") ||
+                lower.startsWith("gemini-4") ||
+                lower.startsWith("gemini-3.9") ||
+                lower.startsWith("gemini-3.8") ||
                 lower.contains("thinking")
         }
 
         fun googleModelPriority(modelId: String): Int {
             val lower = modelId.lowercase()
             return when {
+                lower.startsWith("gemini-5") -> 120
+                lower.startsWith("gemini-4") && lower.contains("carbon") -> 118
+                lower.contains("carbon") -> 116
                 lower.startsWith("gemini-4") && lower.contains("argon") -> 115
                 lower.startsWith("gemini-4") && lower.contains("hydrogen") -> 114
-                lower.startsWith("gemini-4") -> 112
-                lower.startsWith("gemini-3.8") -> 108
-                lower.startsWith("gemini-3.5") -> 104
-                lower.contains("gemini-3") && lower.contains("flash") && !lower.contains("lite") -> 100
-                lower.contains("gemini-3.1-pro") -> 96
-                lower.contains("gemini-3") && lower.contains("pro") -> 94
-                lower.contains("gemini-3") && lower.contains("lite") -> 90
-                lower.contains("gemini-3") -> 88
-                lower == "gemini-2.5-flash" -> 84
-                lower == "gemini-2.5-flash-lite" -> 76
+                lower.startsWith("gemini-4") && lower.contains("pro") -> 113
+                lower.startsWith("gemini-4") && lower.contains("neon") -> 112
+                lower.startsWith("gemini-4") -> 111
+                lower.startsWith("gemini-3.9") -> 109
+                lower.startsWith("gemini-3.8") && lower.contains("pro") -> 108
+                lower.startsWith("gemini-3.8") -> 107
                 else -> 0
             }
         }
@@ -1268,20 +1509,15 @@ class MultiModelAiClient {
                 lower.contains("3-7-sonnet") -> "Sonnet 3.7"
                 lower.contains("3-5-sonnet") -> "Sonnet 3.5"
                 lower.contains("3-5-haiku") -> "Haiku 3.5"
+                lower.contains("4-carbon") -> "4 Carbon"
+                lower.contains("carbon") -> "Carbon"
                 lower.contains("4-argon") -> "4 Argon"
                 lower.contains("4-hydrogen") -> "4 Hydrogen"
+                lower.contains("4-neon") -> "4 Neon"
+                lower.contains("4-pro") -> "4 Pro"
+                lower.contains("4-flash") -> "4 Flash"
+                lower.contains("3.8-pro") -> "3.8 Pro"
                 lower.contains("3.8-flash") -> "3.8 Flash"
-                lower.contains("3.5-flash-lite") -> "3.5 Lite"
-                lower.contains("3.1-pro") -> "3.1 Pro"
-                lower.contains("3.1-flash-lite") -> "3.1 Lite"
-                lower.contains("3.1-flash") -> "3.1 Flash"
-                lower.contains("3-pro") || lower.contains("3.0-pro") -> "3 Pro"
-                lower.contains("3-flash-lite") || lower.contains("3.0-flash-lite") -> "3 Lite"
-                lower.contains("3-flash") || lower.contains("3.0-flash") -> "3 Flash"
-                lower.contains("2.5-pro") -> "2.5 Pro"
-                lower.contains("2.5-flash-lite") -> "2.5 Lite"
-                lower.contains("2.5-flash") -> "2.5 Flash"
-                lower.contains("2.0-flash") -> "2.0 Flash"
                 else -> displayName.removePrefix("Gemini ").trim().take(14)
             }
         }
@@ -1339,25 +1575,9 @@ class MultiModelAiClient {
                         if (filtered.isNotEmpty() || items.isEmpty()) {
                             filtered
                         } else {
-                            // If a previously saved key only had retired models cached, upgrade to active models
-                            listOf(
-                                "gemini-3-flash-preview" to "Gemini 3 Flash Preview",
-                                "gemini-3.1-pro-preview" to "Gemini 3.1 Pro Preview",
-                                "gemini-2.5-flash" to "Gemini 2.5 Flash",
-                                "gemini-2.5-flash-lite" to "Gemini 2.5 Flash-Lite"
-                            ).map { (id, name) ->
-                                AiProviderModel(
-                                    id = "google_api:$id",
-                                    vendor = AiVendorGroup.GOOGLE_API,
-                                    displayName = name,
-                                    providerName = "Google AI Studio (Verified Key)",
-                                    modelId = id,
-                                    badge = shortenModelBadge(name, id),
-                                    description = "Active Gemini model ($id)",
-                                    supportsThinkingLevels = supportsGoogleThinking(id),
-                                    systemPersona = "You are $name ($id) inside Visual Studio Code."
-                                )
-                            }
+                            // If a previously saved key only had legacy (<3.8) models cached, upgrade automatically
+                            // to Gemini 3.8 Flash & Gemini 4+ models so the verified key stays active without old models.
+                            modernDefaultGoogleApiModels()
                         }
                     }
                     AiVendorGroup.ANTHROPIC -> filterAndPrioritizeAnthropicModels(items)
@@ -1431,8 +1651,8 @@ class MultiModelAiClient {
          */
         fun normalizeConversationHistory(
             history: List<AiChatHistoryEntry>,
-            maxMessages: Int = 20,
-            maxTotalChars: Int = 24_000
+            maxMessages: Int = 14,
+            maxTotalChars: Int = 14_000
         ): List<AiChatHistoryEntry> {
             val cleaned = mutableListOf<AiChatHistoryEntry>()
             for (raw in history) {
@@ -1848,8 +2068,16 @@ class MultiModelAiClient {
             allowExtendedThinking: Boolean
         ): JSONObject? {
             val lower = modelId.trim().removePrefix("models/").lowercase()
-            val isProOrFlagship = lower.contains("pro") || lower.contains("argon") || lower.contains("hydrogen")
-            val isGemini3Or4 = lower.startsWith("gemini-3") || lower.startsWith("gemini-4")
+            val isProOrFlagship = lower.contains("pro") ||
+                lower.contains("argon") ||
+                lower.contains("hydrogen") ||
+                lower.contains("carbon")
+            val isGemini3Or4 = lower.startsWith("gemini-3") ||
+                lower.startsWith("gemini-4") ||
+                lower.startsWith("gemini-5") ||
+                lower.contains("carbon") ||
+                lower.contains("argon") ||
+                lower.contains("hydrogen")
             return when {
                 !allowExtendedThinking || thinkingLevel == AiThinkingLevel.LOW -> {
                     when {
@@ -1861,7 +2089,7 @@ class MultiModelAiClient {
                     }
                 }
                 thinkingLevel == AiThinkingLevel.MEDIUM -> JSONObject().apply {
-                    put("thinkingBudget", if (isProOrFlagship) 2048 else 1024)
+                    put("thinkingBudget", if (isProOrFlagship) 1024 else 512)
                 }
                 else -> JSONObject().apply {
                     put("thinkingBudget", thinkingLevel.budgetTokens)
@@ -1884,8 +2112,16 @@ class MultiModelAiClient {
     ) = generationConfig {
         temperature = if (!allowExtendedThinking || thinkingLevel == AiThinkingLevel.LOW) 0.3f else 0.4f
         val lower = modelId.lowercase()
-        val isProOrFlagship = lower.contains("pro") || lower.contains("argon") || lower.contains("hydrogen")
-        val isGemini3Or4 = lower.startsWith("gemini-3") || lower.startsWith("gemini-4")
+        val isProOrFlagship = lower.contains("pro") ||
+            lower.contains("argon") ||
+            lower.contains("hydrogen") ||
+            lower.contains("carbon")
+        val isGemini3Or4 = lower.startsWith("gemini-3") ||
+            lower.startsWith("gemini-4") ||
+            lower.startsWith("gemini-5") ||
+            lower.contains("carbon") ||
+            lower.contains("argon") ||
+            lower.contains("hydrogen")
         thinkingConfig = thinkingConfig {
             when {
                 !allowExtendedThinking || thinkingLevel == AiThinkingLevel.LOW -> {
@@ -1898,7 +2134,7 @@ class MultiModelAiClient {
                     }
                 }
                 thinkingLevel == AiThinkingLevel.MEDIUM -> {
-                    this.thinkingBudget = if (isProOrFlagship) 2048 else 1024
+                    this.thinkingBudget = if (isProOrFlagship) 1024 else 512
                 }
                 else -> {
                     this.thinkingBudget = thinkingLevel.budgetTokens
@@ -1965,8 +2201,13 @@ class MultiModelAiClient {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.8-flash",
             generationConfig = generationConfig {
+                temperature = 0.15f
+                maxOutputTokens = 768
                 responseMimeType = "application/json"
                 responseSchema = completionSchema
+                thinkingConfig = thinkingConfig {
+                    this.thinkingLevel = ThinkingLevel.MINIMAL
+                }
             }
         )
     }
@@ -2126,37 +2367,71 @@ class MultiModelAiClient {
             AiVendorGroup.GOOGLE_SSO -> {
                 val streamedBuilder = StringBuilder()
                 try {
+                    if (firebaseAppCheckRejectedInSession && hasGoogleSsoFallbackKey()) {
+                        throw IllegalStateException("Firebase App Check rejected in session; routing directly to Google AI Studio REST.")
+                    }
                     var lastPreviewLines = 0
-                    val model = getFirebaseModel(provider.modelId, systemInstruction = systemInstruction)
+                    val model = getFirebaseModel(
+                        modelId = provider.modelId,
+                        systemInstruction = systemInstruction,
+                        thinkingLevel = thinkingLevel,
+                        allowExtendedThinking = !isChatPrompt &&
+                            provider.supportsThinkingLevels &&
+                            thinkingLevel == AiThinkingLevel.HIGH
+                    )
                     val priorContents = buildFirebaseHistoryContents(cleanHistory)
                     val responseFlow = if (priorContents.isNotEmpty()) {
                         model.startChat(history = priorContents).sendMessageStream(userTurnPrompt)
                     } else {
                         model.generateContentStream(userTurnPrompt)
                     }
-                    responseFlow.collect { chunk ->
-                        val piece = chunk.text.orEmpty()
-                        if (piece.isNotEmpty()) {
-                            streamedBuilder.append(piece)
-                            if (!isChatPrompt && onLiveCodePreview != null) {
-                                val currentText = streamedBuilder.toString()
-                                if (!currentText.trimStart().startsWith("[CHAT_REPLY]", ignoreCase = true)) {
-                                    val cleanPartial = stripCodeFences(
-                                        currentText.removePrefix("[CODE_EDIT]").removePrefix("[code_edit]").trimStart()
-                                    )
-                                    val linesNow = cleanPartial.lines().size
-                                    if (linesNow >= lastPreviewLines + 3 || linesNow <= 4) {
-                                        lastPreviewLines = linesNow
-                                        onLiveCodePreview(cleanPartial, linesNow)
+                    val firstChunkTimeoutMs = if (hasGoogleSsoFallbackKey()) 12_000L else 45_000L
+                    var receivedFirstChunk = false
+                    var ttftTimedOut = false
+                    coroutineScope {
+                        val collectJob = launch {
+                            responseFlow.collect { chunk ->
+                                val piece = chunk.text.orEmpty()
+                                if (piece.isNotEmpty()) {
+                                    receivedFirstChunk = true
+                                    streamedBuilder.append(piece)
+                                    if (!isChatPrompt && onLiveCodePreview != null) {
+                                        val currentText = streamedBuilder.toString()
+                                        if (!currentText.trimStart().startsWith("[CHAT_REPLY]", ignoreCase = true)) {
+                                            val cleanPartial = stripCodeFences(
+                                                currentText.removePrefix("[CODE_EDIT]").removePrefix("[code_edit]").trimStart()
+                                            )
+                                            val linesNow = cleanPartial.lines().size
+                                            if (linesNow >= lastPreviewLines + 3 || linesNow <= 4) {
+                                                lastPreviewLines = linesNow
+                                                onLiveCodePreview(cleanPartial, linesNow)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        val watchdog = launch {
+                            delay(firstChunkTimeoutMs)
+                            if (!receivedFirstChunk) {
+                                ttftTimedOut = true
+                                collectJob.cancel()
+                            }
+                        }
+                        try {
+                            collectJob.join()
+                        } finally {
+                            watchdog.cancel()
+                        }
+                    }
+                    if (ttftTimedOut) {
+                        throw IllegalStateException("Firebase AI Logic (${provider.modelId}) timed out before first token.")
                     }
                     val raw = streamedBuilder.toString().trim()
                     if (raw.isBlank()) {
                         throw IllegalStateException("Firebase AI Logic (${provider.modelId}) returned an empty response.")
                     }
+                    firebaseAppCheckRejectedInSession = false
                     return@withContext buildCodingOrChatResult(
                         provider = provider,
                         thinkingLevel = thinkingLevel,
@@ -2170,6 +2445,9 @@ class MultiModelAiClient {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    if (isAppCheckErrorMessage(e.message) || isAppCheckErrorMessage(e.cause?.message)) {
+                        firebaseAppCheckRejectedInSession = true
+                    }
                     if (hasGoogleSsoFallbackKey()) {
                         val requestedAsGoogleApi = runtimeGoogleModels.find {
                             it.modelId.equals(provider.modelId, ignoreCase = true)
@@ -2184,7 +2462,9 @@ class MultiModelAiClient {
                             prompt = userTurnPrompt,
                             systemInstructionOverride = systemInstruction,
                             thinkingLevel = thinkingLevel,
-                            supportsThinking = requestedAsGoogleApi.supportsThinkingLevels && !isChatPrompt,
+                            supportsThinking = requestedAsGoogleApi.supportsThinkingLevels &&
+                                !isChatPrompt &&
+                                thinkingLevel == AiThinkingLevel.HIGH,
                             history = cleanHistory,
                             onLiveCodePreview = if (isChatPrompt) null else onLiveCodePreview
                         )
@@ -2329,13 +2609,9 @@ class MultiModelAiClient {
                     } else {
                         val preferredFallbackOrder = listOf(
                             "gemini-3.8-flash",
-                            "gemini-3-flash-preview",
-                            "gemini-3.5-flash-lite",
-                            "gemini-3.1-pro-preview",
-                            "gemini-2.5-flash",
-                            "gemini-2.5-flash-lite",
                             "gemini-4-argon",
-                            "gemini-4-hydrogen"
+                            "gemini-4-hydrogen",
+                            "gemini-carbon"
                         )
                         val allSsoCandidates = buildList {
                             add(provider)
@@ -2390,19 +2666,44 @@ class MultiModelAiClient {
                                 } else {
                                     model.generateContentStream(userTurnPrompt)
                                 }
-                                responseFlow.collect { chunk ->
-                                    val piece = chunk.text.orEmpty()
-                                    if (piece.isNotEmpty()) {
-                                        streamedBuilder.append(piece)
-                                        onLiveTextChunk?.invoke(streamedBuilder.toString())
-                                        if (onLiveCodePreview != null) {
-                                            maybeEmitLivePreview(
-                                                accumulated = streamedBuilder.toString(),
-                                                lastPreviewLines = lastPreviewLines,
-                                                onLiveCodePreview = onLiveCodePreview
-                                            )?.let { lastPreviewLines = it }
+                                val firstChunkTimeoutMs = if (hasGoogleSsoFallbackKey()) 12_000L else 45_000L
+                                var receivedFirstChunk = false
+                                var ttftTimedOut = false
+                                coroutineScope {
+                                    val collectJob = launch {
+                                        responseFlow.collect { chunk ->
+                                            val piece = chunk.text.orEmpty()
+                                            if (piece.isNotEmpty()) {
+                                                receivedFirstChunk = true
+                                                streamedBuilder.append(piece)
+                                                onLiveTextChunk?.invoke(streamedBuilder.toString())
+                                                if (onLiveCodePreview != null) {
+                                                    maybeEmitLivePreview(
+                                                        accumulated = streamedBuilder.toString(),
+                                                        lastPreviewLines = lastPreviewLines,
+                                                        onLiveCodePreview = onLiveCodePreview
+                                                    )?.let { lastPreviewLines = it }
+                                                }
+                                            }
                                         }
                                     }
+                                    val watchdog = launch {
+                                        delay(firstChunkTimeoutMs)
+                                        if (!receivedFirstChunk) {
+                                            ttftTimedOut = true
+                                            collectJob.cancel()
+                                        }
+                                    }
+                                    try {
+                                        collectJob.join()
+                                    } finally {
+                                        watchdog.cancel()
+                                    }
+                                }
+                                if (ttftTimedOut) {
+                                    throw IllegalStateException(
+                                        "Firebase AI Logic (${candidate.modelId}) timed out before first token."
+                                    )
                                 }
                                 val raw = streamedBuilder.toString().trim()
                                 if (raw.isBlank()) {
@@ -2652,13 +2953,23 @@ class MultiModelAiClient {
             AiVendorGroup.GOOGLE_SSO -> {
                 val fullPrompt = "${provider.systemPersona}\n\n$prompt"
                 try {
-                    val response = cloudAutoCompleteModel.generateContent(fullPrompt)
+                    if (firebaseAppCheckRejectedInSession && hasGoogleSsoFallbackKey()) {
+                        throw IllegalStateException("Firebase App Check rejected in session; routing inline completion directly to Google AI Studio REST.")
+                    }
+                    val inlineTimeoutMs = if (hasGoogleSsoFallbackKey()) 10_000L else 30_000L
+                    val response = withTimeout(inlineTimeoutMs) {
+                        cloudAutoCompleteModel.generateContent(fullPrompt)
+                    }
                     val jsonString = response.text
                         ?: throw IllegalStateException("Firebase AI Logic returned an empty completion.")
+                    firebaseAppCheckRejectedInSession = false
                     return@withContext JSONObject(jsonString)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    if (isAppCheckErrorMessage(e.message) || isAppCheckErrorMessage(e.cause?.message)) {
+                        firebaseAppCheckRejectedInSession = true
+                    }
                     if (hasGoogleSsoFallbackKey()) {
                         val requestedAsGoogleApi = runtimeGoogleModels.find {
                             it.modelId.equals(provider.modelId, ignoreCase = true)
@@ -2740,12 +3051,13 @@ class MultiModelAiClient {
                 if (!hasGoogleApiKey()) {
                     throw IllegalStateException("Google AI Studio API key is not authenticated. Open 'Manage AI Keys' to verify.")
                 }
+                val isChatPrompt = isConversationalOrQuestionPrompt(prompt, cleanHistory.isNotEmpty())
                 val (directResponse, thinking, usedProvider) = callGoogleGeminiRestStreamingWithFallback(
                     provider = provider,
                     prompt = prompt,
                     systemInstructionOverride = systemInstruction,
                     thinkingLevel = thinkingLevel,
-                    supportsThinking = provider.supportsThinkingLevels,
+                    supportsThinking = provider.supportsThinkingLevels && !isChatPrompt && thinkingLevel == AiThinkingLevel.HIGH,
                     history = cleanHistory
                 )
                 if (thinking.isNotBlank()) {
@@ -2756,13 +3068,24 @@ class MultiModelAiClient {
             }
 
             AiVendorGroup.GOOGLE_SSO -> {
+                val isChatPrompt = isConversationalOrQuestionPrompt(prompt, cleanHistory.isNotEmpty())
                 val personaSystem = buildString {
                     appendLine("[Active AI Engine: ${provider.displayName} (${provider.modelId}) | ${thinkingLevel.label}]")
                     append(systemInstruction)
                 }
                 var emittedAny = false
                 try {
-                    val model = getFirebaseModel(provider.modelId, systemInstruction = personaSystem)
+                    if (firebaseAppCheckRejectedInSession && hasGoogleSsoFallbackKey()) {
+                        throw IllegalStateException("Firebase App Check rejected in session; routing stream directly to Google AI Studio REST.")
+                    }
+                    val model = getFirebaseModel(
+                        modelId = provider.modelId,
+                        systemInstruction = personaSystem,
+                        thinkingLevel = thinkingLevel,
+                        allowExtendedThinking = provider.supportsThinkingLevels &&
+                            !isChatPrompt &&
+                            thinkingLevel == AiThinkingLevel.HIGH
+                    )
                     val priorContents = buildFirebaseHistoryContents(cleanHistory)
                     val responseFlow = if (priorContents.isNotEmpty()) {
                         model.startChat(history = priorContents).sendMessageStream(prompt)
@@ -2776,9 +3099,13 @@ class MultiModelAiClient {
                             emit(piece)
                         }
                     }
+                    firebaseAppCheckRejectedInSession = false
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    if (isAppCheckErrorMessage(e.message) || isAppCheckErrorMessage(e.cause?.message)) {
+                        firebaseAppCheckRejectedInSession = true
+                    }
                     if (!emittedAny && hasGoogleSsoFallbackKey()) {
                         val requestedAsGoogleApi = runtimeGoogleModels.find {
                             it.modelId.equals(provider.modelId, ignoreCase = true)
@@ -2793,7 +3120,9 @@ class MultiModelAiClient {
                             prompt = prompt,
                             systemInstructionOverride = systemInstruction,
                             thinkingLevel = thinkingLevel,
-                            supportsThinking = requestedAsGoogleApi.supportsThinkingLevels,
+                            supportsThinking = requestedAsGoogleApi.supportsThinkingLevels &&
+                                !isChatPrompt &&
+                                thinkingLevel == AiThinkingLevel.HIGH,
                             history = cleanHistory
                         )
                         emittedAny = true
@@ -2819,14 +3148,22 @@ class MultiModelAiClient {
         val candidates = mutableListOf<AiProviderModel>()
         val prefersFlagship = failedModelId.contains("pro", ignoreCase = true) ||
             failedModelId.contains("argon", ignoreCase = true) ||
-            failedModelId.contains("hydrogen", ignoreCase = true)
+            failedModelId.contains("hydrogen", ignoreCase = true) ||
+            failedModelId.contains("carbon", ignoreCase = true)
 
-        // 1. Prefer verified models discovered on the user's actual Google AI Studio subscription first
+        // 1. Prefer verified >=3.8 / Gemini 4+ models discovered on the user's actual Google AI Studio subscription first
         runtimeGoogleModels
-            .filter { !unavailableRestModels.contains(it.modelId.lowercase()) && googleModelPriority(it.modelId) > 20 }
+            .filter {
+                isActiveModernGoogleModel(it.modelId) &&
+                    !unavailableRestModels.contains(it.modelId.lowercase()) &&
+                    googleModelPriority(it.modelId) > 20
+            }
             .sortedByDescending { model ->
                 val base = googleModelPriority(model.modelId)
-                if (prefersFlagship && model.modelId.contains("pro", ignoreCase = true)) base + 20 else base
+                val healthPenalty = if (isModelInTransientCooldown(model.modelId)) -200 else 0
+                val flashRecoveryBonus = if (isModelInTransientCooldown(failedModelId) && model.modelId.contains("flash", ignoreCase = true)) 25 else 0
+                val flagshipBonus = if (prefersFlagship && (model.modelId.contains("pro", ignoreCase = true) || model.modelId.contains("argon", ignoreCase = true))) 20 else 0
+                base + healthPenalty + flashRecoveryBonus + flagshipBonus
             }
             .forEach { model ->
                 if (seenIds.add(model.modelId.lowercase())) {
@@ -2834,20 +3171,20 @@ class MultiModelAiClient {
                 }
             }
 
-        // 2. Active GA / Preview fallbacks (prioritize Gemini 3 series before 2.5 Flash)
-        val highAvailabilityModels = if (prefersFlagship) {
+        // 2. Active Gemini 3.8 Flash & Gemini 4+ fallbacks only (no legacy <=3.5 models)
+        val highAvailabilityModels = if (prefersFlagship && !isModelInTransientCooldown(failedModelId)) {
             listOf(
-                "gemini-3.1-pro-preview" to "Gemini 3.1 Pro Preview",
-                "gemini-3-flash-preview" to "Gemini 3 Flash Preview",
-                "gemini-2.5-flash" to "Gemini 2.5 Flash",
-                "gemini-2.5-flash-lite" to "Gemini 2.5 Flash-Lite"
+                "gemini-4-argon" to "Gemini 4 Argon",
+                "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+                "gemini-carbon" to "Gemini Carbon",
+                "gemini-3.8-flash" to "Gemini 3.8 Flash"
             )
         } else {
             listOf(
-                "gemini-3-flash-preview" to "Gemini 3 Flash Preview",
-                "gemini-2.5-flash" to "Gemini 2.5 Flash",
-                "gemini-3.1-pro-preview" to "Gemini 3.1 Pro Preview",
-                "gemini-2.5-flash-lite" to "Gemini 2.5 Flash-Lite"
+                "gemini-3.8-flash" to "Gemini 3.8 Flash",
+                "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+                "gemini-4-argon" to "Gemini 4 Argon",
+                "gemini-carbon" to "Gemini Carbon"
             )
         }
         highAvailabilityModels.forEach { (id, name) ->
@@ -2867,7 +3204,9 @@ class MultiModelAiClient {
             }
         }
 
-        return candidates.take(5)
+        return candidates
+            .sortedBy { if (isModelInTransientCooldown(it.modelId)) 1 else 0 }
+            .take(4)
     }
 
     private fun callGoogleGeminiRestStreamingWithFallback(
@@ -2884,6 +3223,45 @@ class MultiModelAiClient {
         allowModelFallback: Boolean = !runtimeForceSelectedGoogleModel
     ): Triple<String, String, AiProviderModel> {
         val sysPrompt = systemInstructionOverride?.takeIf { it.isNotBlank() } ?: provider.systemPersona
+
+        // If the primary model is currently in a transient 429/503 cooldown and failover is allowed,
+        // route directly to the healthiest alternative first instead of burning another failing round-trip.
+        if (allowModelFallback && isModelInTransientCooldown(provider.modelId)) {
+            val healthyFirst = buildGoogleFallbackCandidates(provider.modelId)
+                .firstOrNull { !isModelInTransientCooldown(it.modelId) }
+            if (healthyFirst != null) {
+                try {
+                    val retargetedSys = systemInstructionOverride?.takeIf { it.isNotBlank() }?.let { base ->
+                        WorkspaceAgentProtocol.retargetSystemInstruction(
+                            baseInstruction = base,
+                            requestedProvider = originalProviderForIdentity,
+                            actualProvider = healthyFirst
+                        )
+                    } ?: healthyFirst.systemPersona
+                    val (text, thinking) = callGoogleGeminiRestStreaming(
+                        modelId = healthyFirst.modelId,
+                        prompt = prompt,
+                        systemInstruction = retargetedSys,
+                        thinkingLevel = thinkingLevel,
+                        supportsThinking = supportsThinking && healthyFirst.supportsThinkingLevels,
+                        history = history,
+                        attachments = attachments,
+                        onLiveCodePreview = onLiveCodePreview,
+                        onLiveTextChunk = onLiveTextChunk
+                    )
+                    return Triple(text, thinking, healthyFirst)
+                } catch (cooldownCandidateErr: Exception) {
+                    val code = (cooldownCandidateErr as? GoogleGeminiHttpException)?.statusCode
+                    if (code == 404 || isModelUnavailable404(cooldownCandidateErr.message)) {
+                        unavailableRestModels.add(healthyFirst.modelId.lowercase())
+                    } else if (isHighDemandOrTransientError(code, cooldownCandidateErr.message)) {
+                        markModelTransientlyOverloaded(healthyFirst.modelId)
+                    }
+                    // Fall through to normal path below if fast cooldown route failed
+                }
+            }
+        }
+
         try {
             val (text, thinking) = callGoogleGeminiRestStreaming(
                 modelId = provider.modelId,
@@ -2901,6 +3279,8 @@ class MultiModelAiClient {
             val statusCode = (err as? GoogleGeminiHttpException)?.statusCode
             if (statusCode == 404 || isModelUnavailable404(err.message)) {
                 unavailableRestModels.add(provider.modelId.lowercase())
+            } else if (isHighDemandOrTransientError(statusCode, err.message)) {
+                markModelTransientlyOverloaded(provider.modelId)
             }
             if (!allowModelFallback) {
                 val baseMsg = err.message ?: "Google model ${provider.modelId} request failed."
@@ -2915,11 +3295,8 @@ class MultiModelAiClient {
 
             var lastError: Exception = err
             val candidates = buildGoogleFallbackCandidates(provider.modelId)
-            for ((index, candidate) in candidates.withIndex()) {
+            for (candidate in candidates) {
                 try {
-                    if (index > 0) {
-                        Thread.sleep(200L)
-                    }
                     Log.w(
                         TAG,
                         "Model ${provider.modelId} encountered ${statusCode ?: "error"} (${err.message?.take(80)}); failing over to ${candidate.modelId}"
@@ -2936,7 +3313,7 @@ class MultiModelAiClient {
                         prompt = prompt,
                         systemInstruction = candidateSysPrompt,
                         thinkingLevel = thinkingLevel,
-                        // Disable explicit thinkingBudget during high-demand failover for maximum server availability
+                        // Disable explicit thinkingBudget during high-demand failover for maximum server availability & lowest TTFT
                         supportsThinking = false,
                         history = history,
                         attachments = attachments,
@@ -2948,6 +3325,8 @@ class MultiModelAiClient {
                     val nextStatus = (nextErr as? GoogleGeminiHttpException)?.statusCode
                     if (nextStatus == 404 || isModelUnavailable404(nextErr.message)) {
                         unavailableRestModels.add(candidate.modelId.lowercase())
+                    } else if (isHighDemandOrTransientError(nextStatus, nextErr.message)) {
+                        markModelTransientlyOverloaded(candidate.modelId)
                     }
                     if (!isModelFailoverEligible(nextStatus, nextErr.message)) {
                         throw nextErr
@@ -2971,8 +3350,7 @@ class MultiModelAiClient {
         onLiveTextChunk: ((partialRawText: String) -> Unit)? = null
     ): Pair<String, String> {
         val apiKey = URLEncoder.encode(effectiveGoogleApiKey(), "UTF-8")
-        val streamUrl = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:streamGenerateContent?alt=sse&key=$apiKey"
-        val unaryUrl = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=$apiKey"
+        val endpointSpecs = buildGoogleRestEndpointSpecs(modelId = modelId, encodedApiKey = apiKey)
         val contentsArray = buildGoogleGeminiContentsArray(history, prompt, attachments)
 
         // Explicitly disable/minimize thinking for simple chat & LOW mode so Gemini doesn't burn 5-15s on hidden thinking tokens!
@@ -3004,55 +3382,112 @@ class MultiModelAiClient {
         }
 
         var lastStreamException: Exception? = null
-
-        // Stage 1: Try SSE Streaming with explicit low-latency / capped thinkingConfig
-        try {
-            val primaryResult = streamGoogleGeminiSse(
-                urlStr = streamUrl,
-                bodyJson = buildPayload(includeThinking = thinkingCfgJson != null),
-                onLiveCodePreview = onLiveCodePreview,
-                onLiveTextChunk = onLiveTextChunk
-            )
-            if (primaryResult != null) return primaryResult
-        } catch (e: Exception) {
-            lastStreamException = e
-            val code = (e as? GoogleGeminiHttpException)?.statusCode
-            if (code == 404) {
-                unavailableRestModels.add(modelId.lowercase())
-            }
-            // If it's a hard auth/permission/404 error on this model, don't waste time retrying thinkingConfig or unary
-            if (code != null && code !in listOf(400, 429, 500, 502, 503, 504)) {
-                throw e
-            }
+        val requestedLower = modelId.trim().removePrefix("models/").lowercase()
+        val maxSpecsToTry = if (requestedLower.contains("carbon")) {
+            if (resolvedCarbonEndpointCache.containsKey(requestedLower)) 2 else 4
+        } else {
+            endpointSpecs.size
         }
 
-        // Stage 2: If Stage 1 sent thinkingConfig and returned null (HTTP 400 thinking field unsupported) or transient error, retry SSE cleanly
-        if (thinkingCfgJson != null) {
+        for (spec in endpointSpecs.take(maxSpecsToTry)) {
+            var endpointMissing404 = false
+            var stage1ReturnedEmptyOrThinkingRejected = false
+            var stage1TransportFailure = false
+
+            // Stage 1: Try SSE Streaming with explicit low-latency / capped thinkingConfig
             try {
-                val noThinkingResult = streamGoogleGeminiSse(
-                    urlStr = streamUrl,
-                    bodyJson = buildPayload(includeThinking = false),
+                val primaryResult = streamGoogleGeminiSse(
+                    urlStr = spec.streamUrl,
+                    bodyJson = buildPayload(includeThinking = thinkingCfgJson != null),
                     onLiveCodePreview = onLiveCodePreview,
                     onLiveTextChunk = onLiveTextChunk
                 )
-                if (noThinkingResult != null) return noThinkingResult
+                if (primaryResult != null) {
+                    preferredRestApiVersion[requestedLower] = spec.apiVersion
+                    if (requestedLower.contains("carbon")) {
+                        resolvedCarbonEndpointCache[requestedLower] = spec.apiVersion to spec.modelId
+                    }
+                    return primaryResult
+                }
+                stage1ReturnedEmptyOrThinkingRejected = true
             } catch (e: Exception) {
                 lastStreamException = e
+                val code = (e as? GoogleGeminiHttpException)?.statusCode
+                if (code == 404 || isModelUnavailable404(e.message)) {
+                    endpointMissing404 = true
+                } else if (code == 400) {
+                    // HTTP 400 (e.g. unsupported field): allow Stage 2 without thinkingConfig on this spec
+                    stage1ReturnedEmptyOrThinkingRejected = true
+                } else if (code != null) {
+                    // Definite API HTTP error (401/403/429/500/502/503/504): fail fast without hammering the same endpoint 3x
+                    throw e
+                } else {
+                    stage1TransportFailure = true
+                }
+            }
+
+            if (endpointMissing404) {
+                continue
+            }
+
+            // Stage 2: ONLY if Stage 1 sent thinkingConfig and received HTTP 400 / empty 2xx rejection, retry SSE cleanly without thinkingConfig
+            if (stage1ReturnedEmptyOrThinkingRejected && thinkingCfgJson != null) {
+                try {
+                    val noThinkingResult = streamGoogleGeminiSse(
+                        urlStr = spec.streamUrl,
+                        bodyJson = buildPayload(includeThinking = false),
+                        onLiveCodePreview = onLiveCodePreview,
+                        onLiveTextChunk = onLiveTextChunk
+                    )
+                    if (noThinkingResult != null) {
+                        preferredRestApiVersion[requestedLower] = spec.apiVersion
+                        if (requestedLower.contains("carbon")) {
+                            resolvedCarbonEndpointCache[requestedLower] = spec.apiVersion to spec.modelId
+                        }
+                        return noThinkingResult
+                    }
+                } catch (e: Exception) {
+                    lastStreamException = e
+                    val code = (e as? GoogleGeminiHttpException)?.statusCode
+                    if (code == 404 || isModelUnavailable404(e.message)) {
+                        continue
+                    } else if (code != null && code != 400) {
+                        throw e
+                    }
+                }
+            }
+
+            // Stage 3: Fallback to non-SSE unary `:generateContent` ONLY on empty 2xx stream or transport glitch (never on explicit 4xx/5xx API overload)
+            if (stage1ReturnedEmptyOrThinkingRejected || stage1TransportFailure) {
+                try {
+                    val unaryResult = callGoogleGeminiUnaryGenerateContent(
+                        urlStr = spec.unaryUrl,
+                        bodyJson = buildPayload(includeThinking = false),
+                        onLiveCodePreview = onLiveCodePreview
+                    )
+                    if (unaryResult != null) {
+                        preferredRestApiVersion[requestedLower] = spec.apiVersion
+                        if (requestedLower.contains("carbon")) {
+                            resolvedCarbonEndpointCache[requestedLower] = spec.apiVersion to spec.modelId
+                        }
+                        return unaryResult
+                    }
+                } catch (e: Exception) {
+                    lastStreamException = e
+                    val code = (e as? GoogleGeminiHttpException)?.statusCode
+                    if (code == 404 || isModelUnavailable404(e.message)) {
+                        continue
+                    } else if (code != null) {
+                        throw e
+                    }
+                }
             }
         }
 
-        // Stage 3: Fallback to non-SSE unary `:generateContent` endpoint on the same model
-        try {
-            val unaryResult = callGoogleGeminiUnaryGenerateContent(
-                urlStr = unaryUrl,
-                bodyJson = buildPayload(includeThinking = false),
-                onLiveCodePreview = onLiveCodePreview
-            )
-            if (unaryResult != null) return unaryResult
-        } catch (e: Exception) {
-            lastStreamException = e
+        val finalStatus = (lastStreamException as? GoogleGeminiHttpException)?.statusCode
+        if (finalStatus == 404 || isModelUnavailable404(lastStreamException?.message)) {
+            unavailableRestModels.add(requestedLower)
         }
-
         throw (lastStreamException ?: IllegalStateException("Empty response from Google Gemini API ($modelId)."))
     }
 
@@ -3064,17 +3499,19 @@ class MultiModelAiClient {
         val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
         val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 90_000
+            connectTimeout = 7_000
+            readTimeout = 45_000
             doOutput = true
+            useCaches = false
             setFixedLengthStreamingMode(bodyBytes.size)
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Connection", "keep-alive")
         }
 
         try {
             connection.outputStream.use { os ->
-                os.write(bodyJson.toByteArray(Charsets.UTF_8))
+                os.write(bodyBytes)
                 os.flush()
             }
             val statusCode = connection.responseCode
@@ -3134,12 +3571,14 @@ class MultiModelAiClient {
         val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
         val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 120_000
+            connectTimeout = 7_000
+            readTimeout = 45_000
             doOutput = true
+            useCaches = false
             setFixedLengthStreamingMode(bodyBytes.size)
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
+            setRequestProperty("Connection", "keep-alive")
         }
 
         try {

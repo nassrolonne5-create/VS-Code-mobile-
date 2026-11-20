@@ -62,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -84,7 +85,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -97,7 +101,6 @@ import com.example.data.model.IdeThemePalette
 import com.example.data.model.IdeThemes
 import com.example.data.model.Project
 import com.example.data.model.VsCodeExtension
-import com.example.data.model.analyzeWorkspaceProblems
 import com.example.data.remote.AiProviderModel
 import com.example.data.remote.AiVendorGroup
 import com.example.data.remote.MultiModelAiClient
@@ -214,8 +217,23 @@ fun AppNavigation(auth: FirebaseAuth = Firebase.auth) {
 @Composable
 fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    // Flush workspace projects, open files, editor edits, and AI chat history whenever app goes to background or closes
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.persistAllStateImmediately()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.persistAllStateImmediately()
+        }
+    }
 
     val settings by viewModel.userSettingsState.collectAsStateWithLifecycle()
     val palette = remember(settings.themeId) { IdeThemes.fromId(settings.themeId) }
@@ -230,6 +248,7 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
     val isSplitEditorActive by viewModel.isSplitEditorActive.collectAsStateWithLifecycle()
     val isDiffModeActive by viewModel.isDiffModeActive.collectAsStateWithLifecycle()
     val isZenModeActive by viewModel.isZenModeActive.collectAsStateWithLifecycle()
+    val isLivePreviewActive by viewModel.isLivePreviewActive.collectAsStateWithLifecycle()
     val isCommandPaletteOpen by viewModel.isCommandPaletteOpen.collectAsStateWithLifecycle()
     val commandPaletteInitialQuery by viewModel.commandPaletteInitialQuery.collectAsStateWithLifecycle()
 
@@ -274,6 +293,11 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
     val outputLogs by viewModel.outputLogs.collectAsStateWithLifecycle()
     val debugLogs by viewModel.debugLogs.collectAsStateWithLifecycle()
     val terminalHistory by viewModel.terminalHistory.collectAsStateWithLifecycle()
+    val problems by viewModel.problemsState.collectAsStateWithLifecycle()
+    val lastVulnScanSummary by viewModel.lastVulnScanSummary.collectAsStateWithLifecycle()
+    val isLivePentestingEnabled by viewModel.isLivePentestingEnabled.collectAsStateWithLifecycle()
+    val lastSecurityAuditReport by viewModel.lastSecurityAuditReport.collectAsStateWithLifecycle()
+    val isForceSelectedGoogleModel by viewModel.isForceSelectedGoogleModel.collectAsStateWithLifecycle()
 
     val projects = (projectsUiState as? DataUiState.Success<List<Project>>)?.data.orEmpty()
     val selectedProject = projects.find { it.id == selectedProjectId } ?: projects.firstOrNull()
@@ -293,19 +317,25 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
     val userSnippets = (userSnippetsUiState as? DataUiState.Success<List<CodeSnippet>>)?.data.orEmpty()
     val hasPendingWrites = allFiles.any { it.hasPendingWrites } || projects.any { it.hasPendingWrites }
 
-    val problems = remember(allFiles, activeFile?.id, editorBuffer) {
-        analyzeWorkspaceProblems(allFiles, activeFile?.id, editorBuffer)
-    }
-
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var newFileInitialFolder by remember { mutableStateOf("src/main") }
     var showQuickSnippetDialog by remember { mutableStateOf(false) }
     var showAccountDialog by remember { mutableStateOf(false) }
+    var isCopilotExpanded by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = isZenModeActive || isDiffModeActive || isCommandPaletteOpen) {
+    LaunchedEffect(activeTab, isSidebarVisible) {
+        if (!isSidebarVisible || activeTab != IdeActivityTab.AI_COPILOT) {
+            isCopilotExpanded = false
+        }
+    }
+
+    val isCopilotFullScreen = isCopilotExpanded && activeTab == IdeActivityTab.AI_COPILOT && isSidebarVisible && !isZenModeActive
+
+    BackHandler(enabled = isCopilotFullScreen || isZenModeActive || isDiffModeActive || isCommandPaletteOpen) {
         when {
             isCommandPaletteOpen -> viewModel.closeCommandPalette()
+            isCopilotFullScreen -> isCopilotExpanded = false
             isDiffModeActive -> viewModel.toggleDiffMode()
             isZenModeActive -> viewModel.toggleZenMode()
         }
@@ -406,25 +436,25 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                         )
                     }
 
-                    // Wide Screen Docked Side Bar
+                    // Wide Screen Docked Side Bar (expands to full workbench width when AI Copilot is maximized)
                     if (isWideScreen && isSidebarVisible && !isZenModeActive) {
                         Box(
-                            modifier = Modifier
-                                .width(sidebarWidth)
+                            modifier = (if (isCopilotFullScreen) Modifier.weight(1f) else Modifier.width(sidebarWidth))
                                 .fillMaxHeight()
                                 .border(0.5.dp, palette.borderColor)
                         ) {
-                            ActiveSidePanelContent(
+                            IdeSideBarHost(
+                                viewModel = viewModel,
                                 activeTab = activeTab,
                                 projects = projects,
                                 selectedProject = selectedProject,
-                                files = allFiles,
+                                allFiles = allFiles,
                                 openFiles = openFiles,
                                 activeFile = activeFile,
                                 customFolders = customFolders,
                                 expandedFolders = expandedFolders,
                                 userSnippets = userSnippets,
-                                currentEditorBuffer = editorBuffer,
+                                editorBuffer = editorBuffer,
                                 commits = commits,
                                 collabEvents = collabEvents,
                                 cursorLine = cursorLine,
@@ -437,128 +467,40 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                                 selectedAiProvider = selectedAiProvider,
                                 aiUiState = aiUiState,
                                 isAutoDetecting = isAutoDetecting,
-                                currentUserId = viewModel.currentUserId,
                                 palette = palette,
-                                onSelectProject = { viewModel.selectProject(it) },
-                                onSelectFile = { file -> viewModel.openFile(file) },
-                                onOpenFileAtLine = { file, ln -> viewModel.openFile(file, ln) },
-                                onCloseOpenEditor = { fileId -> viewModel.closeFileTab(fileId, allFiles) },
-                                onDeleteFile = { file ->
-                                    selectedProject?.let { viewModel.deleteFile(it.id, file, allFiles) }
-                                },
-                                onRenameOrMoveFile = { file, newPath ->
-                                    viewModel.renameOrMoveFile(file, newPath)
-                                },
-                                onToggleFolder = { viewModel.toggleFolderExpanded(it) },
-                                onExpandAllFolders = { viewModel.expandAllFolders(allFiles) },
-                                onCollapseAllFolders = { viewModel.collapseAllFolders() },
-                                onCreateFolder = { viewModel.createCustomFolder(it) },
+                                appLanguage = appLanguage,
+                                isVerifyingKeys = isVerifyingKeys,
+                                keyVerificationErrors = keyVerificationErrors,
+                                selectedThinkingLevel = selectedThinkingLevel,
+                                aiChatMessages = aiChatMessages,
+                                pendingAiAttachments = pendingAiAttachments,
+                                isLivePentestingEnabled = isLivePentestingEnabled,
+                                hasLastSecurityReport = !lastSecurityAuditReport.isNullOrBlank(),
+                                isForceSelectedGoogleModel = isForceSelectedGoogleModel,
+                                isCopilotFullScreen = isCopilotFullScreen,
+                                autoCloseOnAction = false,
+                                onToggleCopilotExpanded = { isCopilotExpanded = !isCopilotExpanded },
                                 onNewProjectClick = { showNewProjectDialog = true },
                                 onNewFileInFolderClick = { folder ->
                                     newFileInitialFolder = folder
                                     showNewFileDialog = true
                                 },
-                                onJumpToLine = { ln -> viewModel.jumpToLine(ln) },
-                                onReplaceAllInWorkspace = { search, replace, matchCase ->
-                                    viewModel.replaceAllInWorkspace(search, replace, matchCase, allFiles, activeFile)
-                                },
-                                onStartOrStopDebug = { viewModel.toggleDebugSession(activeFile) },
-                                onToggleBreakpoint = { ln -> viewModel.toggleBreakpoint(ln) },
-                                onToggleExtension = { ext -> viewModel.toggleExtension(ext) },
-                                onInsertSnippet = { snippet ->
-                                    viewModel.insertSnippetIntoEditor(snippet, activeFile)
-                                },
-                                onCreateSnippet = { title, prefix, lang, cat, desc, code ->
-                                    viewModel.createSnippet(title, prefix, lang, cat, desc, code)
-                                },
-                                onDeleteSnippet = { viewModel.deleteSnippet(it) },
-                                onSwitchBranch = { branch ->
-                                    selectedProject?.let { viewModel.switchBranch(it, branch) }
-                                },
-                                onCommitChanges = { msg ->
-                                    selectedProject?.let { viewModel.commitWorkspaceChanges(it, msg, allFiles) }
-                                },
-                                onRestoreCommit = { commit ->
-                                    selectedProject?.let { viewModel.restoreCommit(it, commit, allFiles) }
-                                },
-                                onOpenDiffViewer = { viewModel.toggleDiffMode() },
-                                onSelectAiProvider = { viewModel.selectAiProvider(it) },
-                                onOpenAiKeysDialog = { viewModel.openAiKeysDialog() },
-                                onTriggerAutoComplete = { viewModel.triggerAutoDetectCompletion(activeFile) },
-                                onRunAiAction = { prompt -> viewModel.runAiCodeStreamAction(prompt, activeFile) },
-                                onCodeDirectlyInEditor = { prompt ->
-                                    viewModel.codeDirectlyInEditorWithAi(prompt, activeFile)
-                                },
-                                onApplyAiOutput = { text, replace ->
-                                    viewModel.applyAiOutputToEditor(text, replace, activeFile)
-                                },
-                                onAddCollaborator = { uid, name ->
-                                    selectedProject?.let { viewModel.addTeamCollaborator(it, uid, name, allFiles) }
-                                },
-                                onPostCollabEvent = { type, msg ->
-                                    selectedProject?.let {
-                                        viewModel.postCollaborationMessage(
-                                            it,
-                                            type,
-                                            activeFile?.path.orEmpty(),
-                                            cursorLine,
-                                            msg
-                                        )
-                                    }
-                                },
-                                onToggleCollabStatus = { viewModel.toggleCollabEventStatus(it) },
-                                onSelectTheme = { viewModel.updateSettings(themeId = it) },
-                                onFontSizeChange = { viewModel.updateSettings(fontSizeSp = it) },
-                                onToggleAutoCompleteSetting = { viewModel.updateSettings(autoCompleteEnabled = it) },
-                                onToggleWordWrap = { viewModel.updateSettings(wordWrap = it) },
-                                onToggleMinimap = { viewModel.updateSettings(showMinimap = it) },
-                                onToggleOfflineMode = { viewModel.toggleOfflineMode() },
-                                onSignOut = {
-                                    signOut(credentialManager, scope)
-                                },
-                                appLanguage = appLanguage,
-                                onChangeAppLanguage = { viewModel.setAppLanguage(context, it) },
-                                isSignedIn = viewModel.isSignedIn,
-                                isVerifyingKeys = isVerifyingKeys,
-                                keyVerificationErrors = keyVerificationErrors,
-                                onVerifySingleProviderKey = { vendor, key, baseUrl ->
-                                    viewModel.verifyAndSaveSingleProviderKey(vendor, key, baseUrl)
-                                },
-                                onClearProviderKey = { vendor ->
-                                    viewModel.clearProviderKey(vendor)
-                                },
-                                selectedThinkingLevel = selectedThinkingLevel,
-                                onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
-                                aiChatMessages = aiChatMessages,
-                                pendingAiAttachments = pendingAiAttachments,
-                                onAttachAiUris = { viewModel.attachUrisToAiPrompt(it) },
-                                onRemovePendingAiAttachment = { viewModel.removePendingAiAttachment(it) },
-                                onImportAttachmentToWorkspace = { viewModel.importAttachmentToWorkspace(it) },
-                                onClearAiChatHistory = { viewModel.clearAiChatHistory() },
-                                onOpenWorkspaceFileByPath = { viewModel.openWorkspaceFileByPath(it) },
-                                onConfirmAgentDeleteFile = { turnId, fileId ->
-                                    viewModel.confirmAgentFileDeletion(turnId, fileId)
-                                },
-                                onDismissAgentDeleteFile = { turnId, fileId ->
-                                    viewModel.dismissAgentFileDeletion(turnId, fileId)
-                                },
-                                viewModel = viewModel
+                                onSignOut = { signOut(credentialManager, scope) }
                             )
                         }
                     }
 
                     // ZONE 4: Full-Width Editor Group + Docked Bottom Panel + Compact Slide-Over Sidebar Drawer
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    ) {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            CodeEditorPane(
-                                isSignedIn = viewModel.isSignedIn,
-                                currentUserId = viewModel.currentUserId,
+                    if (!(isWideScreen && isCopilotFullScreen)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            IdeEditorGroupAndBottomPanel(
+                                viewModel = viewModel,
                                 projects = projects,
-                                project = selectedProject,
+                                selectedProject = selectedProject,
                                 allFiles = allFiles,
                                 openFiles = openFiles,
                                 activeFile = activeFile,
@@ -568,8 +510,11 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                                 isSplitEditorActive = isSplitEditorActive,
                                 isDiffModeActive = isDiffModeActive,
                                 isZenModeActive = isZenModeActive,
+                                isLivePreviewActive = isLivePreviewActive,
+                                isBottomPanelVisible = isBottomPanelVisible,
+                                isBottomPanelMaximized = isBottomPanelMaximized,
+                                activeBottomTab = activeBottomTab,
                                 editorBuffer = editorBuffer,
-                                baselineCommittedContent = activeFile?.content.orEmpty(),
                                 cursorLine = cursorLine,
                                 cursorColumn = cursorColumn,
                                 breakpoints = breakpoints,
@@ -586,279 +531,89 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                                 isDirectCodingInEditor = isDirectCodingInEditor,
                                 aiThinkingTrace = aiThinkingTrace,
                                 aiActionStatus = aiActionStatus,
-                                aiStreamingText = (aiUiState as? com.example.ui.viewmodel.AiUiState.Streaming)?.partialText.orEmpty(),
+                                aiUiState = aiUiState,
                                 aiChatMessages = aiChatMessages,
                                 pendingAiAttachments = pendingAiAttachments,
-                                hasUndoAiSnapshot = undoAiBufferSnapshot != null,
-                                onSelectAiProvider = { viewModel.selectAiProvider(it) },
-                                onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
-                                onOpenAiKeysDialog = { viewModel.openAiKeysDialog() },
-                                onToggleInlineAiCoder = { viewModel.toggleInlineAiCoder() },
-                                onCodeDirectlyInEditor = { prompt ->
-                                    viewModel.codeDirectlyInEditorWithAi(prompt, activeFile)
-                                },
-                                onAttachAiUris = { viewModel.attachUrisToAiPrompt(it) },
-                                onRemovePendingAiAttachment = { viewModel.removePendingAiAttachment(it) },
-                                onImportAttachmentToWorkspace = { viewModel.importAttachmentToWorkspace(it) },
-                                onUndoLastAiEdit = { viewModel.undoLastAiEditorWrite(activeFile) },
-                                onClearAiActivityTrace = { viewModel.clearAiActivityTrace() },
-                                onClearAiChatHistory = { viewModel.clearAiChatHistory() },
-                                onOpenWorkspaceFileByPath = { viewModel.openWorkspaceFileByPath(it) },
-                                onConfirmAgentDeleteFile = { turnId, fileId ->
-                                    viewModel.confirmAgentFileDeletion(turnId, fileId)
-                                },
-                                onDismissAgentDeleteFile = { turnId, fileId ->
-                                    viewModel.dismissAgentFileDeletion(turnId, fileId)
-                                },
-                                onAuthSuccess = { viewModel.closeWelcomeTab() },
-                                onSelectWelcomeTab = { viewModel.openWelcomeTab() },
-                                onCloseWelcomeTab = { viewModel.closeWelcomeTab() },
-                                onSelectFileTab = { viewModel.openFile(it) },
-                                onCloseFileTab = { viewModel.closeFileTab(it, allFiles) },
+                                undoAiBufferSnapshot = undoAiBufferSnapshot,
+                                problems = problems,
+                                outputLogs = outputLogs,
+                                debugLogs = debugLogs,
+                                terminalHistory = terminalHistory,
+                                lastVulnScanSummary = lastVulnScanSummary,
+                                appLanguage = appLanguage,
                                 onNewFileClicked = {
                                     newFileInitialFolder = "src/main"
                                     showNewFileDialog = true
                                 },
                                 onNewProjectClicked = { showNewProjectDialog = true },
-                                onSelectProject = { viewModel.selectProject(it) },
-                                onEditorTextChanged = { text, ln, col ->
-                                    viewModel.onEditorTextChanged(text, ln, col, activeFile)
-                                },
-                                onJumpToLine = { ln -> viewModel.jumpToLine(ln) },
-                                onToggleBreakpoint = { ln -> viewModel.toggleBreakpoint(ln) },
-                                onInsertSymbol = { sym -> viewModel.insertSymbolOrSnippetAtCursor(sym, activeFile) },
-                                onSaveNow = { viewModel.saveCurrentBufferImmediately() },
-                                onRunActiveCode = { viewModel.runActiveCodeInTerminal(selectedProject, allFiles, activeFile) },
-                                onToggleSplitEditor = { viewModel.toggleSplitEditor() },
-                                onToggleDiffMode = { viewModel.toggleDiffMode() },
-                                onToggleZenMode = { viewModel.toggleZenMode() },
-                                onOpenCommandPalette = { viewModel.openCommandPalette("> ") },
-                                onOpenGlobalSearch = { viewModel.selectActivityTab(IdeActivityTab.SEARCH) },
-                                onOpenTerminal = { viewModel.selectBottomPanelTab(com.example.data.model.BottomPanelTab.TERMINAL) },
-                                onOpenAiCopilot = { viewModel.selectActivityTab(IdeActivityTab.AI_COPILOT) },
-                                onOpenRunDebug = { viewModel.selectActivityTab(IdeActivityTab.RUN_DEBUG) },
-                                onOpenExtensions = { viewModel.selectActivityTab(IdeActivityTab.EXTENSIONS) },
-                                onOpenThemes = { viewModel.selectActivityTab(IdeActivityTab.THEMES_SETTINGS) },
-                                onOpenQuickSnippets = { showQuickSnippetDialog = true },
-                                onTriggerAutoComplete = { viewModel.triggerAutoDetectCompletion(activeFile) },
-                                onAcceptSuggestion = { viewModel.acceptInlineSuggestion(activeFile) },
-                                onDismissSuggestion = { viewModel.dismissInlineSuggestion() },
-                                onOpenExplorer = { viewModel.selectActivityTab(IdeActivityTab.EXPLORER) },
-                                appLanguage = appLanguage,
-                                modifier = Modifier.weight(1f)
+                                onOpenQuickSnippets = { showQuickSnippetDialog = true }
                             )
 
-                            // Docked VS Code Bottom Panel (PROBLEMS, OUTPUT, DEBUG CONSOLE, TERMINAL)
-                            if (isBottomPanelVisible && !isZenModeActive) {
-                                VsCodeBottomPanel(
-                                    activeTab = activeBottomTab,
-                                    isMaximized = isBottomPanelMaximized,
-                                    problems = problems,
-                                    outputLogs = outputLogs,
-                                    debugLogs = debugLogs,
-                                    terminalHistory = terminalHistory,
-                                    branchName = selectedProject?.branch ?: "main",
-                                    palette = palette,
-                                    onSelectTab = { viewModel.selectBottomPanelTab(it) },
-                                    onToggleMaximize = { viewModel.toggleBottomPanelMaximize() },
-                                    onClosePanel = { viewModel.toggleBottomPanel() },
-                                    onClearActivePanel = { viewModel.clearActiveBottomPanel() },
-                                    onClickProblem = { prob ->
-                                        val targetFile = allFiles.find { it.id == prob.fileId }
-                                        if (targetFile != null) {
-                                            viewModel.openFile(targetFile, prob.line)
-                                        }
-                                    },
-                                    onRunTerminalCommand = { cmd ->
-                                        viewModel.runTerminalCommand(cmd, selectedProject, allFiles, activeFile)
-                                    },
-                                    onEvaluateDebugExpression = { expr ->
-                                        viewModel.evaluateDebugExpression(expr, activeFile)
+                            // Compact Screen Slide-Over Primary Side Bar + Scrim (expands to 100% width when AI Copilot is maximized)
+                            if (!isWideScreen && isSidebarVisible && !isZenModeActive) {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    Box(
+                                        modifier = (if (isCopilotFullScreen) Modifier.fillMaxSize() else Modifier.width(sidebarWidth).fillMaxHeight())
+                                            .background(palette.sidebarBg)
+                                            .border(0.5.dp, palette.borderColor)
+                                    ) {
+                                        IdeSideBarHost(
+                                            viewModel = viewModel,
+                                            activeTab = activeTab,
+                                            projects = projects,
+                                            selectedProject = selectedProject,
+                                            allFiles = allFiles,
+                                            openFiles = openFiles,
+                                            activeFile = activeFile,
+                                            customFolders = customFolders,
+                                            expandedFolders = expandedFolders,
+                                            userSnippets = userSnippets,
+                                            editorBuffer = editorBuffer,
+                                            commits = commits,
+                                            collabEvents = collabEvents,
+                                            cursorLine = cursorLine,
+                                            breakpoints = breakpoints,
+                                            isDebugRunning = isDebugRunning,
+                                            installedExtensions = installedExtensions,
+                                            settings = settings,
+                                            isOfflineMode = isOfflineMode,
+                                            availableAiModels = availableAiModels,
+                                            selectedAiProvider = selectedAiProvider,
+                                            aiUiState = aiUiState,
+                                            isAutoDetecting = isAutoDetecting,
+                                            palette = palette,
+                                            appLanguage = appLanguage,
+                                            isVerifyingKeys = isVerifyingKeys,
+                                            keyVerificationErrors = keyVerificationErrors,
+                                            selectedThinkingLevel = selectedThinkingLevel,
+                                            aiChatMessages = aiChatMessages,
+                                            pendingAiAttachments = pendingAiAttachments,
+                                            isLivePentestingEnabled = isLivePentestingEnabled,
+                                            hasLastSecurityReport = !lastSecurityAuditReport.isNullOrBlank(),
+                                            isForceSelectedGoogleModel = isForceSelectedGoogleModel,
+                                            isCopilotFullScreen = isCopilotFullScreen,
+                                            autoCloseOnAction = true,
+                                            onToggleCopilotExpanded = { isCopilotExpanded = !isCopilotExpanded },
+                                            onNewProjectClick = { showNewProjectDialog = true },
+                                            onNewFileInFolderClick = { folder ->
+                                                newFileInitialFolder = folder
+                                                showNewFileDialog = true
+                                            },
+                                            onSignOut = { signOut(credentialManager, scope) }
+                                        )
                                     }
-                                )
-                            }
-                        }
 
-                        // Compact Screen Slide-Over Primary Side Bar + Scrim (prevents squishing the Editor!)
-                        if (!isWideScreen && isSidebarVisible && !isZenModeActive) {
-                            Row(modifier = Modifier.fillMaxSize()) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(sidebarWidth)
-                                        .fillMaxHeight()
-                                        .background(palette.sidebarBg)
-                                        .border(0.5.dp, palette.borderColor)
-                                ) {
-                                    ActiveSidePanelContent(
-                                        activeTab = activeTab,
-                                        projects = projects,
-                                        selectedProject = selectedProject,
-                                        files = allFiles,
-                                        openFiles = openFiles,
-                                        activeFile = activeFile,
-                                        customFolders = customFolders,
-                                        expandedFolders = expandedFolders,
-                                        userSnippets = userSnippets,
-                                        currentEditorBuffer = editorBuffer,
-                                        commits = commits,
-                                        collabEvents = collabEvents,
-                                        cursorLine = cursorLine,
-                                        breakpoints = breakpoints,
-                                        isDebugRunning = isDebugRunning,
-                                        installedExtensions = installedExtensions,
-                                        settings = settings,
-                                        isOfflineMode = isOfflineMode,
-                                        availableAiModels = availableAiModels,
-                                        selectedAiProvider = selectedAiProvider,
-                                        aiUiState = aiUiState,
-                                        isAutoDetecting = isAutoDetecting,
-                                        currentUserId = viewModel.currentUserId,
-                                        palette = palette,
-                                        onSelectProject = {
-                                            viewModel.selectProject(it)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onSelectFile = { file ->
-                                            viewModel.openFile(file)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onOpenFileAtLine = { file, ln ->
-                                            viewModel.openFile(file, ln)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onCloseOpenEditor = { fileId -> viewModel.closeFileTab(fileId, allFiles) },
-                                        onDeleteFile = { file ->
-                                            selectedProject?.let { viewModel.deleteFile(it.id, file, allFiles) }
-                                        },
-                                        onRenameOrMoveFile = { file, newPath ->
-                                            viewModel.renameOrMoveFile(file, newPath)
-                                        },
-                                        onToggleFolder = { viewModel.toggleFolderExpanded(it) },
-                                        onExpandAllFolders = { viewModel.expandAllFolders(allFiles) },
-                                        onCollapseAllFolders = { viewModel.collapseAllFolders() },
-                                        onCreateFolder = { viewModel.createCustomFolder(it) },
-                                        onNewProjectClick = { showNewProjectDialog = true },
-                                        onNewFileInFolderClick = { folder ->
-                                            newFileInitialFolder = folder
-                                            showNewFileDialog = true
-                                        },
-                                        onJumpToLine = { ln ->
-                                            viewModel.jumpToLine(ln)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onReplaceAllInWorkspace = { search, replace, matchCase ->
-                                            viewModel.replaceAllInWorkspace(search, replace, matchCase, allFiles, activeFile)
-                                        },
-                                        onStartOrStopDebug = {
-                                            viewModel.toggleDebugSession(activeFile)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onToggleBreakpoint = { ln -> viewModel.toggleBreakpoint(ln) },
-                                        onToggleExtension = { ext -> viewModel.toggleExtension(ext) },
-                                        onInsertSnippet = { snippet ->
-                                            viewModel.insertSnippetIntoEditor(snippet, activeFile)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onCreateSnippet = { title, prefix, lang, cat, desc, code ->
-                                            viewModel.createSnippet(title, prefix, lang, cat, desc, code)
-                                        },
-                                        onDeleteSnippet = { viewModel.deleteSnippet(it) },
-                                        onSwitchBranch = { branch ->
-                                            selectedProject?.let { viewModel.switchBranch(it, branch) }
-                                        },
-                                        onCommitChanges = { msg ->
-                                            selectedProject?.let { viewModel.commitWorkspaceChanges(it, msg, allFiles) }
-                                        },
-                                        onRestoreCommit = { commit ->
-                                            selectedProject?.let { viewModel.restoreCommit(it, commit, allFiles) }
-                                        },
-                                        onOpenDiffViewer = {
-                                            viewModel.toggleDiffMode()
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onSelectAiProvider = { viewModel.selectAiProvider(it) },
-                                        onOpenAiKeysDialog = { viewModel.openAiKeysDialog() },
-                                        onTriggerAutoComplete = {
-                                            viewModel.triggerAutoDetectCompletion(activeFile)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onRunAiAction = { prompt -> viewModel.runAiCodeStreamAction(prompt, activeFile) },
-                                        onCodeDirectlyInEditor = { prompt ->
-                                            viewModel.codeDirectlyInEditorWithAi(prompt, activeFile)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onApplyAiOutput = { text, replace ->
-                                            viewModel.applyAiOutputToEditor(text, replace, activeFile)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onAddCollaborator = { uid, name ->
-                                            selectedProject?.let { viewModel.addTeamCollaborator(it, uid, name, allFiles) }
-                                        },
-                                        onPostCollabEvent = { type, msg ->
-                                            selectedProject?.let {
-                                                viewModel.postCollaborationMessage(
-                                                    it,
-                                                    type,
-                                                    activeFile?.path.orEmpty(),
-                                                    cursorLine,
-                                                    msg
-                                                )
-                                            }
-                                        },
-                                        onToggleCollabStatus = { viewModel.toggleCollabEventStatus(it) },
-                                        onSelectTheme = { viewModel.updateSettings(themeId = it) },
-                                        onFontSizeChange = { viewModel.updateSettings(fontSizeSp = it) },
-                                        onToggleAutoCompleteSetting = { viewModel.updateSettings(autoCompleteEnabled = it) },
-                                        onToggleWordWrap = { viewModel.updateSettings(wordWrap = it) },
-                                        onToggleMinimap = { viewModel.updateSettings(showMinimap = it) },
-                                        onToggleOfflineMode = { viewModel.toggleOfflineMode() },
-                                        onSignOut = {
-                                            signOut(credentialManager, scope)
-                                        },
-                                        appLanguage = appLanguage,
-                                        onChangeAppLanguage = { viewModel.setAppLanguage(context, it) },
-                                        isSignedIn = viewModel.isSignedIn,
-                                        isVerifyingKeys = isVerifyingKeys,
-                                        keyVerificationErrors = keyVerificationErrors,
-                                        onVerifySingleProviderKey = { vendor, key, baseUrl ->
-                                            viewModel.verifyAndSaveSingleProviderKey(vendor, key, baseUrl)
-                                        },
-                                        onClearProviderKey = { vendor ->
-                                            viewModel.clearProviderKey(vendor)
-                                        },
-                                        selectedThinkingLevel = selectedThinkingLevel,
-                                        onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
-                                        aiChatMessages = aiChatMessages,
-                                        pendingAiAttachments = pendingAiAttachments,
-                                        onAttachAiUris = { viewModel.attachUrisToAiPrompt(it) },
-                                        onRemovePendingAiAttachment = { viewModel.removePendingAiAttachment(it) },
-                                        onImportAttachmentToWorkspace = {
-                                            viewModel.importAttachmentToWorkspace(it)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onClearAiChatHistory = { viewModel.clearAiChatHistory() },
-                                        onOpenWorkspaceFileByPath = {
-                                            viewModel.openWorkspaceFileByPath(it)
-                                            viewModel.toggleSidebar()
-                                        },
-                                        onConfirmAgentDeleteFile = { turnId, fileId ->
-                                            viewModel.confirmAgentFileDeletion(turnId, fileId)
-                                        },
-                                        onDismissAgentDeleteFile = { turnId, fileId ->
-                                            viewModel.dismissAgentFileDeletion(turnId, fileId)
-                                        },
-                                        viewModel = viewModel
-                                    )
+                                    // Tap-to-dismiss Scrim over the remaining right edge (hidden when Copilot is fullscreen)
+                                    if (!isCopilotFullScreen) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .background(Color.Black.copy(alpha = 0.45f))
+                                                .clickable { viewModel.toggleSidebar() }
+                                        )
+                                    }
                                 }
-
-                                // Tap-to-dismiss Scrim over the remaining right edge
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .background(Color.Black.copy(alpha = 0.45f))
-                                        .clickable { viewModel.toggleSidebar() }
-                                )
                             }
                         }
                     }
@@ -874,7 +629,7 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                     problems = problems,
                     activeAiBadge = selectedAiProvider?.let {
                         "${it.badge} • ${selectedThinkingLevel.shortBadge}"
-                    } ?: "Connect AI",
+                    },
                     isOfflineMode = isOfflineMode,
                     hasPendingWrites = hasPendingWrites,
                     palette = palette,
@@ -906,7 +661,9 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                         },
                         onNewProjectRequest = { showNewProjectDialog = true },
                         onQuickSnippetRequest = { showQuickSnippetDialog = true },
-                        activeFile = activeFile
+                        activeFile = activeFile,
+                        project = selectedProject,
+                        allFiles = allFiles
                     )
                 },
                 onOpenFile = { file -> viewModel.openFile(file) }
@@ -978,6 +735,416 @@ fun IdeWorkspaceScreen(viewModel: IdeViewModel) {
                         anthropicBaseUrl = anthropicBaseUrl
                     )
                 }
+            )
+        }
+    }
+}
+
+@Composable
+private fun IdeSideBarHost(
+    viewModel: IdeViewModel,
+    activeTab: IdeActivityTab,
+    projects: List<Project>,
+    selectedProject: Project?,
+    allFiles: List<CodeFile>,
+    openFiles: List<CodeFile>,
+    activeFile: CodeFile?,
+    customFolders: Set<String>,
+    expandedFolders: Set<String>,
+    userSnippets: List<CodeSnippet>,
+    editorBuffer: String,
+    commits: List<CommitRecord>,
+    collabEvents: List<CollabEvent>,
+    cursorLine: Int,
+    breakpoints: Set<Int>,
+    isDebugRunning: Boolean,
+    installedExtensions: Set<String>,
+    settings: com.example.data.model.UserSettings,
+    isOfflineMode: Boolean,
+    availableAiModels: List<AiProviderModel>,
+    selectedAiProvider: AiProviderModel?,
+    aiUiState: com.example.ui.viewmodel.AiUiState,
+    isAutoDetecting: Boolean,
+    palette: IdeThemePalette,
+    appLanguage: String,
+    isVerifyingKeys: Boolean,
+    keyVerificationErrors: List<String>,
+    selectedThinkingLevel: com.example.data.remote.AiThinkingLevel,
+    aiChatMessages: List<com.example.data.remote.AiChatTurn>,
+    pendingAiAttachments: List<com.example.data.remote.AiAttachment>,
+    isLivePentestingEnabled: Boolean,
+    hasLastSecurityReport: Boolean,
+    isForceSelectedGoogleModel: Boolean,
+    isCopilotFullScreen: Boolean,
+    autoCloseOnAction: Boolean,
+    onToggleCopilotExpanded: () -> Unit,
+    onNewProjectClick: () -> Unit,
+    onNewFileInFolderClick: (String) -> Unit,
+    onSignOut: () -> Unit
+) {
+    val context = LocalContext.current
+    fun maybeCloseDrawer() {
+        if (autoCloseOnAction) viewModel.toggleSidebar()
+    }
+    ActiveSidePanelContent(
+        activeTab = activeTab,
+        projects = projects,
+        selectedProject = selectedProject,
+        files = allFiles,
+        openFiles = openFiles,
+        activeFile = activeFile,
+        customFolders = customFolders,
+        expandedFolders = expandedFolders,
+        userSnippets = userSnippets,
+        currentEditorBuffer = editorBuffer,
+        commits = commits,
+        collabEvents = collabEvents,
+        cursorLine = cursorLine,
+        breakpoints = breakpoints,
+        isDebugRunning = isDebugRunning,
+        installedExtensions = installedExtensions,
+        settings = settings,
+        isOfflineMode = isOfflineMode,
+        availableAiModels = availableAiModels,
+        selectedAiProvider = selectedAiProvider,
+        aiUiState = aiUiState,
+        isAutoDetecting = isAutoDetecting,
+        currentUserId = viewModel.currentUserId,
+        palette = palette,
+        onSelectProject = {
+            viewModel.selectProject(it)
+            maybeCloseDrawer()
+        },
+        onSelectFile = { file ->
+            viewModel.openFile(file)
+            maybeCloseDrawer()
+        },
+        onOpenFileAtLine = { file, ln ->
+            viewModel.openFile(file, ln)
+            maybeCloseDrawer()
+        },
+        onCloseOpenEditor = { fileId -> viewModel.closeFileTab(fileId, allFiles) },
+        onDeleteFile = { file ->
+            selectedProject?.let { viewModel.deleteFile(it.id, file, allFiles) }
+        },
+        onRenameOrMoveFile = { file, newPath -> viewModel.renameOrMoveFile(file, newPath) },
+        onToggleFolder = { viewModel.toggleFolderExpanded(it) },
+        onExpandAllFolders = { viewModel.expandAllFolders(allFiles) },
+        onCollapseAllFolders = { viewModel.collapseAllFolders() },
+        onCreateFolder = { viewModel.createCustomFolder(it) },
+        onNewProjectClick = onNewProjectClick,
+        onNewFileInFolderClick = onNewFileInFolderClick,
+        onJumpToLine = { ln ->
+            viewModel.jumpToLine(ln)
+            maybeCloseDrawer()
+        },
+        onReplaceAllInWorkspace = { search, replace, matchCase ->
+            viewModel.replaceAllInWorkspace(search, replace, matchCase, allFiles, activeFile)
+        },
+        onStartOrStopDebug = {
+            viewModel.toggleDebugSession(activeFile)
+            maybeCloseDrawer()
+        },
+        onToggleBreakpoint = { ln -> viewModel.toggleBreakpoint(ln) },
+        onRunInCloudSandbox = { stdin ->
+            viewModel.runInCloudSandbox(selectedProject, allFiles, activeFile, stdin)
+            maybeCloseDrawer()
+        },
+        onToggleExtension = { ext -> viewModel.toggleExtension(ext) },
+        onInsertSnippet = { snippet ->
+            viewModel.insertSnippetIntoEditor(snippet, activeFile)
+            maybeCloseDrawer()
+        },
+        onCreateSnippet = { title, prefix, lang, cat, desc, code ->
+            viewModel.createSnippet(title, prefix, lang, cat, desc, code)
+        },
+        onDeleteSnippet = { viewModel.deleteSnippet(it) },
+        onSwitchBranch = { branch ->
+            selectedProject?.let { viewModel.switchBranch(it, branch) }
+        },
+        onCommitChanges = { msg ->
+            selectedProject?.let { viewModel.commitWorkspaceChanges(it, msg, allFiles) }
+        },
+        onRestoreCommit = { commit ->
+            selectedProject?.let { viewModel.restoreCommit(it, commit, allFiles) }
+        },
+        onOpenDiffViewer = {
+            viewModel.toggleDiffMode()
+            maybeCloseDrawer()
+        },
+        onSelectAiProvider = { viewModel.selectAiProvider(it) },
+        onOpenAiKeysDialog = { viewModel.openAiKeysDialog() },
+        onTriggerAutoComplete = {
+            viewModel.triggerAutoDetectCompletion(activeFile)
+            maybeCloseDrawer()
+        },
+        onRunAiAction = { prompt -> viewModel.runAiCodeStreamAction(prompt, activeFile) },
+        onCodeDirectlyInEditor = { prompt ->
+            viewModel.codeDirectlyInEditorWithAi(prompt, activeFile)
+            maybeCloseDrawer()
+        },
+        onApplyAiOutput = { text, replace ->
+            viewModel.applyAiOutputToEditor(text, replace, activeFile)
+            maybeCloseDrawer()
+        },
+        onAddCollaborator = { uid, name ->
+            selectedProject?.let { viewModel.addTeamCollaborator(it, uid, name, allFiles) }
+        },
+        onPostCollabEvent = { type, msg ->
+            selectedProject?.let {
+                viewModel.postCollaborationMessage(
+                    it,
+                    type,
+                    activeFile?.path.orEmpty(),
+                    cursorLine,
+                    msg
+                )
+            }
+        },
+        onToggleCollabStatus = { viewModel.toggleCollabEventStatus(it) },
+        onSelectTheme = { viewModel.updateSettings(themeId = it) },
+        onFontSizeChange = { viewModel.updateSettings(fontSizeSp = it) },
+        onToggleAutoCompleteSetting = { viewModel.updateSettings(autoCompleteEnabled = it) },
+        onToggleWordWrap = { viewModel.updateSettings(wordWrap = it) },
+        onToggleMinimap = { viewModel.updateSettings(showMinimap = it) },
+        onToggleOfflineMode = { viewModel.toggleOfflineMode() },
+        onSignOut = onSignOut,
+        appLanguage = appLanguage,
+        onChangeAppLanguage = { viewModel.setAppLanguage(context, it) },
+        isSignedIn = viewModel.isSignedIn,
+        isVerifyingKeys = isVerifyingKeys,
+        keyVerificationErrors = keyVerificationErrors,
+        onVerifySingleProviderKey = { vendor, key, baseUrl ->
+            viewModel.verifyAndSaveSingleProviderKey(vendor, key, baseUrl)
+        },
+        onClearProviderKey = { vendor -> viewModel.clearProviderKey(vendor) },
+        selectedThinkingLevel = selectedThinkingLevel,
+        onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
+        aiChatMessages = aiChatMessages,
+        pendingAiAttachments = pendingAiAttachments,
+        onAttachAiUris = { viewModel.attachUrisToAiPrompt(it) },
+        onRemovePendingAiAttachment = { viewModel.removePendingAiAttachment(it) },
+        onImportAttachmentToWorkspace = {
+            viewModel.importAttachmentToWorkspace(it)
+            maybeCloseDrawer()
+        },
+        onClearAiChatHistory = { viewModel.clearAiChatHistory() },
+        onOpenWorkspaceFileByPath = {
+            viewModel.openWorkspaceFileByPath(it)
+            maybeCloseDrawer()
+        },
+        onConfirmAgentDeleteFile = { turnId, fileId ->
+            viewModel.confirmAgentFileDeletion(turnId, fileId)
+        },
+        onDismissAgentDeleteFile = { turnId, fileId ->
+            viewModel.dismissAgentFileDeletion(turnId, fileId)
+        },
+        isLivePentestingEnabled = isLivePentestingEnabled,
+        hasLastSecurityReport = hasLastSecurityReport,
+        isForceSelectedGoogleModel = isForceSelectedGoogleModel,
+        isCopilotExpanded = isCopilotFullScreen,
+        onToggleCopilotExpanded = onToggleCopilotExpanded,
+        viewModel = viewModel
+    )
+}
+
+@Composable
+private fun IdeEditorGroupAndBottomPanel(
+    viewModel: IdeViewModel,
+    projects: List<Project>,
+    selectedProject: Project?,
+    allFiles: List<CodeFile>,
+    openFiles: List<CodeFile>,
+    activeFile: CodeFile?,
+    secondarySplitFile: CodeFile?,
+    isWelcomeTabOpen: Boolean,
+    isWelcomeTabActive: Boolean,
+    isSplitEditorActive: Boolean,
+    isDiffModeActive: Boolean,
+    isZenModeActive: Boolean,
+    isLivePreviewActive: Boolean = false,
+    isBottomPanelVisible: Boolean,
+    isBottomPanelMaximized: Boolean,
+    activeBottomTab: com.example.data.model.BottomPanelTab,
+    editorBuffer: String,
+    cursorLine: Int,
+    cursorColumn: Int,
+    breakpoints: Set<Int>,
+    isDirtyBuffer: Boolean,
+    isOfflineMode: Boolean,
+    settings: com.example.data.model.UserSettings,
+    palette: IdeThemePalette,
+    inlineSuggestion: com.example.ui.viewmodel.AutoCompletionSuggestion?,
+    isAutoDetecting: Boolean,
+    availableAiModels: List<AiProviderModel>,
+    selectedAiProvider: AiProviderModel?,
+    selectedThinkingLevel: com.example.data.remote.AiThinkingLevel,
+    isInlineAiCoderOpen: Boolean,
+    isDirectCodingInEditor: Boolean,
+    aiThinkingTrace: String?,
+    aiActionStatus: String?,
+    aiUiState: com.example.ui.viewmodel.AiUiState,
+    aiChatMessages: List<com.example.data.remote.AiChatTurn>,
+    pendingAiAttachments: List<com.example.data.remote.AiAttachment>,
+    undoAiBufferSnapshot: String?,
+    problems: List<com.example.data.model.IdeProblem>,
+    outputLogs: List<String>,
+    debugLogs: List<String>,
+    terminalHistory: List<com.example.data.model.TerminalEntry>,
+    lastVulnScanSummary: String,
+    appLanguage: String,
+    onNewFileClicked: () -> Unit,
+    onNewProjectClicked: () -> Unit,
+    onOpenQuickSnippets: () -> Unit
+) {
+    val context = LocalContext.current
+    Column(modifier = Modifier.fillMaxSize()) {
+        CodeEditorPane(
+            isSignedIn = viewModel.isSignedIn,
+            currentUserId = viewModel.currentUserId,
+            projects = projects,
+            project = selectedProject,
+            allFiles = allFiles,
+            openFiles = openFiles,
+            activeFile = activeFile,
+            secondarySplitFile = secondarySplitFile,
+            isWelcomeTabOpen = isWelcomeTabOpen,
+            isWelcomeTabActive = isWelcomeTabActive,
+            isSplitEditorActive = isSplitEditorActive,
+            isDiffModeActive = isDiffModeActive,
+            isZenModeActive = isZenModeActive,
+            isLivePreviewActive = isLivePreviewActive,
+            editorBuffer = editorBuffer,
+            baselineCommittedContent = activeFile?.content.orEmpty(),
+            cursorLine = cursorLine,
+            cursorColumn = cursorColumn,
+            breakpoints = breakpoints,
+            isDirtyBuffer = isDirtyBuffer,
+            isOfflineMode = isOfflineMode,
+            settings = settings,
+            palette = palette,
+            inlineSuggestion = inlineSuggestion,
+            isAutoDetecting = isAutoDetecting,
+            availableAiModels = availableAiModels,
+            selectedAiProvider = selectedAiProvider,
+            selectedThinkingLevel = selectedThinkingLevel,
+            isInlineAiCoderOpen = isInlineAiCoderOpen,
+            isDirectCodingInEditor = isDirectCodingInEditor,
+            aiThinkingTrace = aiThinkingTrace,
+            aiActionStatus = aiActionStatus,
+            aiStreamingText = (aiUiState as? com.example.ui.viewmodel.AiUiState.Streaming)?.partialText.orEmpty(),
+            aiChatMessages = aiChatMessages,
+            pendingAiAttachments = pendingAiAttachments,
+            hasUndoAiSnapshot = undoAiBufferSnapshot != null,
+            onSelectAiProvider = { viewModel.selectAiProvider(it) },
+            onSelectThinkingLevel = { viewModel.selectThinkingLevel(it) },
+            onOpenAiKeysDialog = { viewModel.openAiKeysDialog() },
+            onToggleInlineAiCoder = { viewModel.toggleInlineAiCoder() },
+            onCodeDirectlyInEditor = { prompt -> viewModel.codeDirectlyInEditorWithAi(prompt, activeFile) },
+            onAttachAiUris = { viewModel.attachUrisToAiPrompt(it) },
+            onRemovePendingAiAttachment = { viewModel.removePendingAiAttachment(it) },
+            onImportAttachmentToWorkspace = { viewModel.importAttachmentToWorkspace(it) },
+            onUndoLastAiEdit = { viewModel.undoLastAiEditorWrite(activeFile) },
+            onClearAiActivityTrace = { viewModel.clearAiActivityTrace() },
+            onClearAiChatHistory = { viewModel.clearAiChatHistory() },
+            onOpenWorkspaceFileByPath = { viewModel.openWorkspaceFileByPath(it) },
+            onConfirmAgentDeleteFile = { turnId, fileId -> viewModel.confirmAgentFileDeletion(turnId, fileId) },
+            onDismissAgentDeleteFile = { turnId, fileId -> viewModel.dismissAgentFileDeletion(turnId, fileId) },
+            onAuthSuccess = { viewModel.closeWelcomeTab() },
+            onSelectWelcomeTab = { viewModel.openWelcomeTab() },
+            onCloseWelcomeTab = { viewModel.closeWelcomeTab() },
+            onSelectFileTab = { viewModel.openFile(it) },
+            onCloseFileTab = { viewModel.closeFileTab(it, allFiles) },
+            onNewFileClicked = onNewFileClicked,
+            onNewProjectClicked = onNewProjectClicked,
+            onSelectProject = { viewModel.selectProject(it) },
+            onEditorTextChanged = { text, ln, col -> viewModel.onEditorTextChanged(text, ln, col, activeFile) },
+            onJumpToLine = { ln -> viewModel.jumpToLine(ln) },
+            onToggleBreakpoint = { ln -> viewModel.toggleBreakpoint(ln) },
+            onInsertSymbol = { sym -> viewModel.insertSymbolOrSnippetAtCursor(sym, activeFile) },
+            onSaveNow = { viewModel.saveCurrentBufferImmediately() },
+            onRunActiveCode = { viewModel.runActiveCodeInTerminal(selectedProject, allFiles, activeFile) },
+            onToggleLivePreview = {
+                viewModel.toggleLivePreview(selectedProject, allFiles, activeFile, createStarterIfMissing = false)
+            },
+            onOpenLivePreview = {
+                viewModel.toggleLivePreview(selectedProject, allFiles, activeFile, createStarterIfMissing = true)
+            },
+            onOpenWebsitePentest = { viewModel.openWebsitePentestPanel() },
+            onFormatDocument = { viewModel.formatActiveDocument(activeFile) },
+            onToggleSplitEditor = { viewModel.toggleSplitEditor() },
+            onToggleDiffMode = { viewModel.toggleDiffMode() },
+            onToggleZenMode = { viewModel.toggleZenMode() },
+            onOpenCommandPalette = { viewModel.openCommandPalette("> ") },
+            onOpenGlobalSearch = { viewModel.selectActivityTab(IdeActivityTab.SEARCH) },
+            onOpenTerminal = { viewModel.selectBottomPanelTab(com.example.data.model.BottomPanelTab.TERMINAL) },
+            onOpenAiCopilot = { viewModel.selectActivityTab(IdeActivityTab.AI_COPILOT) },
+            onOpenRunDebug = { viewModel.selectActivityTab(IdeActivityTab.RUN_DEBUG) },
+            onOpenExtensions = { viewModel.selectActivityTab(IdeActivityTab.EXTENSIONS) },
+            onOpenThemes = { viewModel.selectActivityTab(IdeActivityTab.THEMES_SETTINGS) },
+            onOpenQuickSnippets = onOpenQuickSnippets,
+            onTriggerAutoComplete = { viewModel.triggerAutoDetectCompletion(activeFile) },
+            onAcceptSuggestion = { viewModel.acceptInlineSuggestion(activeFile) },
+            onDismissSuggestion = { viewModel.dismissInlineSuggestion() },
+            onOpenExplorer = { viewModel.selectActivityTab(IdeActivityTab.EXPLORER) },
+            appLanguage = appLanguage,
+            modifier = Modifier.weight(1f)
+        )
+
+        if (isBottomPanelVisible && !isZenModeActive) {
+            VsCodeBottomPanel(
+                activeTab = activeBottomTab,
+                isMaximized = isBottomPanelMaximized,
+                problems = problems,
+                outputLogs = outputLogs,
+                debugLogs = debugLogs,
+                terminalHistory = terminalHistory,
+                branchName = selectedProject?.branch ?: "main",
+                palette = palette,
+                onSelectTab = { viewModel.selectBottomPanelTab(it) },
+                onToggleMaximize = { viewModel.toggleBottomPanelMaximize() },
+                onClosePanel = { viewModel.toggleBottomPanel() },
+                onClearActivePanel = { viewModel.clearActiveBottomPanel() },
+                onClickProblem = { prob ->
+                    if (prob.fileId.startsWith("web_")) {
+                        viewModel.showWebsiteProblemBanner(prob)
+                    } else {
+                        val targetFile = allFiles.find { it.id == prob.fileId }
+                            ?: allFiles.find { it.path.equals(prob.filePath, ignoreCase = true) }
+                        if (targetFile != null) {
+                            viewModel.openFile(targetFile, prob.line)
+                        }
+                    }
+                },
+                onRunTerminalCommand = { cmd ->
+                    viewModel.runTerminalCommand(cmd, selectedProject, allFiles, activeFile)
+                },
+                onEvaluateDebugExpression = { expr ->
+                    viewModel.evaluateDebugExpression(expr, activeFile)
+                },
+                vulnScanSummary = lastVulnScanSummary,
+                onRunVulnerabilityScanner = {
+                    viewModel.runVulnerabilityScanner(openProblemsPanel = true)
+                },
+                onCopyFixSuggestion = { prob ->
+                    val textToCopy = buildString {
+                        if (prob.cweId.isNotBlank()) appendLine("[${prob.cweId}] ${prob.message}")
+                        if (prob.fixSuggestion.isNotBlank()) appendLine("Fix: ${prob.fixSuggestion}")
+                        if (prob.quickFixCode.isNotBlank()) append(prob.quickFixCode)
+                    }.trim()
+                    if (textToCopy.isNotBlank()) {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("CWE Fix Suggestion", textToCopy))
+                        Toast.makeText(
+                            context,
+                            "Copied fix suggestion for ${prob.cweId.ifBlank { prob.code }}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                onApplyProblemFix = { prob -> viewModel.applyProblemQuickFix(prob) },
+                onAskAiFixProblem = { prob -> viewModel.askAiToFixProblem(prob, activeFile) },
+                onOpenWebsitePentest = { viewModel.openWebsitePentestPanel() }
             )
         }
     }
@@ -2007,6 +2174,7 @@ private fun ActiveSidePanelContent(
     onReplaceAllInWorkspace: (String, String, Boolean) -> Unit,
     onStartOrStopDebug: () -> Unit,
     onToggleBreakpoint: (Int) -> Unit,
+    onRunInCloudSandbox: (String) -> Unit = {},
     onToggleExtension: (VsCodeExtension) -> Unit,
     onInsertSnippet: (CodeSnippet) -> Unit,
     onCreateSnippet: (String, String, String, String, String, String) -> Unit,
@@ -2049,6 +2217,11 @@ private fun ActiveSidePanelContent(
     onOpenWorkspaceFileByPath: (String) -> Unit = {},
     onConfirmAgentDeleteFile: (String, String) -> Unit = { _, _ -> },
     onDismissAgentDeleteFile: (String, String) -> Unit = { _, _ -> },
+    isLivePentestingEnabled: Boolean = false,
+    hasLastSecurityReport: Boolean = false,
+    isForceSelectedGoogleModel: Boolean = false,
+    isCopilotExpanded: Boolean = false,
+    onToggleCopilotExpanded: () -> Unit = {},
     viewModel: IdeViewModel? = null
 ) {
     when (activeTab) {
@@ -2137,7 +2310,8 @@ private fun ActiveSidePanelContent(
             palette = palette,
             onStartOrStopDebug = onStartOrStopDebug,
             onToggleBreakpoint = onToggleBreakpoint,
-            onJumpToLine = onJumpToLine
+            onJumpToLine = onJumpToLine,
+            onRunInCloudSandbox = onRunInCloudSandbox
         )
         IdeActivityTab.EXTENSIONS -> ExtensionsMarketplacePanel(
             installedExtensionIds = installedExtensions,
@@ -2177,7 +2351,10 @@ private fun ActiveSidePanelContent(
             onClearAiChatHistory = onClearAiChatHistory,
             onOpenWorkspaceFileByPath = onOpenWorkspaceFileByPath,
             onConfirmAgentDeleteFile = onConfirmAgentDeleteFile,
-            onDismissAgentDeleteFile = onDismissAgentDeleteFile
+            onDismissAgentDeleteFile = onDismissAgentDeleteFile,
+            isExpanded = isCopilotExpanded,
+            onToggleExpand = onToggleCopilotExpanded,
+            appLanguage = appLanguage
         )
         IdeActivityTab.COLLABORATION -> CollaborationPanel(
             project = selectedProject,
@@ -2191,8 +2368,6 @@ private fun ActiveSidePanelContent(
             onToggleStatus = onToggleCollabStatus
         )
         IdeActivityTab.THEMES_SETTINGS -> {
-            val livePentestEnabled = viewModel?.isLivePentestingEnabled?.collectAsStateWithLifecycle()?.value ?: false
-            val forceSelectedGoogle = viewModel?.isForceSelectedGoogleModel?.collectAsStateWithLifecycle()?.value ?: false
             ThemesAndSettingsPanel(
                 settings = settings,
                 isOfflineMode = isOfflineMode,
@@ -2213,21 +2388,30 @@ private fun ActiveSidePanelContent(
                 availableAiModels = availableAiModels,
                 onVerifySingleProviderKey = onVerifySingleProviderKey,
                 onClearProviderKey = onClearProviderKey,
-                isLivePentestingEnabled = livePentestEnabled,
+                isLivePentestingEnabled = isLivePentestingEnabled,
                 onToggleLivePentestingMode = { enabled ->
                     viewModel?.setLivePentestingEnabled(enabled)
                 },
-                onLaunchLivePentestAudit = {
-                    viewModel?.selectActivityTab(IdeActivityTab.AI_COPILOT)
-                    viewModel?.runAiCodeStreamAction(
-                        actionPrompt = "Run a live security pentest audit (<agent_security_scan>[\"workspace\"]</agent_security_scan>) on this workspace, report all OWASP/CWE findings, and recommend defensive remediation fixes.",
-                        activeFile = activeFile
-                    )
+                onLaunchWebsitePentestAudit = { targetUrl, profile ->
+                    viewModel?.launchWebsitePentestAudit(targetUrl, activeFile, profile)
                 },
-                onLaunchWebsitePentestAudit = { targetUrl ->
-                    viewModel?.launchWebsitePentestAudit(targetUrl, activeFile)
+                onScanWebsiteToProblems = { targetUrl, profile ->
+                    viewModel?.scanWebsiteSecurityToProblems(targetUrl, profile, openProblemsPanel = true)
+                    if (viewModel?.isSidebarVisible?.value == true) {
+                        viewModel.toggleSidebar()
+                    }
                 },
-                isForceSelectedGoogleModel = forceSelectedGoogle,
+                hasLastSecurityReport = hasLastSecurityReport,
+                onSaveLastSecurityReport = {
+                    viewModel?.saveLastSecurityReportToWorkspace()
+                },
+                onRunDirectoryVulnScanner = {
+                    viewModel?.runVulnerabilityScanner(openProblemsPanel = true)
+                    if (viewModel?.isSidebarVisible?.value == true) {
+                        viewModel.toggleSidebar()
+                    }
+                },
+                isForceSelectedGoogleModel = isForceSelectedGoogleModel,
                 onToggleForceSelectedGoogleModel = { enabled ->
                     viewModel?.setForceSelectedGoogleModel(enabled)
                 }

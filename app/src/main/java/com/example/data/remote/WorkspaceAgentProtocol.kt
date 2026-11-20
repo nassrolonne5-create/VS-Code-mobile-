@@ -139,7 +139,7 @@ object WorkspaceAgentProtocol {
                 isActive = file.id == activeFile?.id
             )
         }
-        val problemLines = problems.take(15).map { prob ->
+        val problemLines = problems.take(10).map { prob ->
             "[${prob.severity.uppercase()}] ${prob.filePath}:${prob.line} - ${prob.message}"
         }
         return AiWorkspaceSnapshot(
@@ -217,16 +217,19 @@ object WorkspaceAgentProtocol {
         if (snapshot.files.isEmpty()) {
             appendLine("  (empty workspace)")
         } else {
-            snapshot.files.forEach { f ->
+            snapshot.files.take(45).forEach { f ->
                 val marker = if (f.isActive) " [OPEN IN EDITOR]" else ""
                 appendLine("  - ${f.path} (${f.language}, ${f.lineCount} lines, ${f.charCount} chars)$marker")
+            }
+            if (snapshot.files.size > 45) {
+                appendLine("  ... and ${snapshot.files.size - 45} more workspace files")
             }
         }
         if (snapshot.activeFilePath.isNotBlank()) {
             appendLine("\nActive Open File: ${snapshot.activeFilePath} (${snapshot.activeFileLanguage})")
             if (snapshot.activeFileContent.isNotBlank()) {
                 appendLine("--- BEGIN ACTIVE FILE (${snapshot.activeFilePath}) ---")
-                appendLine(snapshot.activeFileContent.take(6000))
+                appendLine(snapshot.activeFileContent.take(4000))
                 appendLine("--- END ACTIVE FILE ---")
             } else {
                 appendLine("(Active file is currently empty)")
@@ -293,16 +296,24 @@ object WorkspaceAgentProtocol {
         appendLine("- Maintain full continuity across prior conversation messages.")
         if (livePentestingMode) {
             appendLine()
-            appendLine("=== 🛡️ LIVE PENTESTING & WEBSITE SECURITY AUDIT MODE (ENABLED) ===")
-            appendLine("The user has enabled 'Live Pentesting Mode' in IDE Parameters.")
-            appendLine("You are authorized to perform live defensive security assessments ONLY when requested by the user:")
-            appendLine("- Workspace SAST audits (OWASP Top 10 / CWE / MASVS across workspace source files).")
-            appendLine("- Website & Endpoint Live Security Audits (non-intrusive TLS/X.509 certificate expiration, OWASP HTTP security headers like HSTS/CSP/XFO, Set-Cookie HttpOnly/Secure/SameSite flags, CORS policy, passive HTML mixed-content/SRI/leaked-key detection, and RFC 9116 security.txt).")
-            appendLine("To trigger a live workspace SAST scan or live website security audit, output:")
+            appendLine("=== 🛡️ LIVE WEBSITE PENTESTING & SECURITY AUDIT TOOLKIT (ENABLED) ===")
+            appendLine("The user has enabled 'Live Pentesting Mode' in Settings (STRICTLY WEBSITES ONLY).")
+            appendLine("CRITICAL SCOPE RULE: All pentesting tools target EXTERNAL WEBSITES & DOMAINS ONLY (`https://...`). NEVER scan or pentest the CodePulse IDE app itself or local workspace files as a pentest target.")
+            appendLine("You have passive, non-intrusive website security auditing tools invoked via $SECURITY_SCAN_TAG_OPEN[...]$SECURITY_SCAN_TAG_CLOSE:")
+            appendLine("  1. \"deep:https://target.com\" (or \"https://target.com\") — Full passive website bug hunt: TLS cipher/cert/SAN inspection, HTTP security headers & deep CSP directive parser, OPTIONS methods check, Set-Cookie flags, CORS posture, HTML POST form CSRF & DOM sink checks, same-origin JS bundle static audit (DOM XSS sinks, postMessage('*'), client SQL string exposure, exposed secrets, source maps, discovered API routes), RFC public metadata (`security.txt`, `robots.txt`, `assetlinks.json`, `sitemap.xml`, OIDC discovery), and DNS DoH posture (SPF, DMARC, CAA).")
+            appendLine("  2. \"js:https://target.com\" — Focused HTML & same-origin client JavaScript bundle static bug/secret/route hunter.")
+            appendLine("  3. \"dns:target.com\" — Focused DNS security posture audit (SPF, DMARC, CAA, A/AAAA resolution).")
+            appendLine("  4. \"meta:https://target.com\" — Focused public RFC metadata & OIDC/robots/security.txt/assetlinks discovery.")
+            appendLine("To trigger one or more website pentesting tools, output:")
             appendLine(SECURITY_SCAN_TAG_OPEN)
-            appendLine("""["workspace", "https://example.com"]""")
+            appendLine("""["deep:https://example.com"]""")
             appendLine(SECURITY_SCAN_TAG_CLOSE)
-            appendLine("For website-only audits, pass only the target URL(s) like [\"https://example.com\"]. CodePulse Studio will execute the live security scan and return structured CWE/OWASP findings in the next turn. Always provide clear vulnerability analysis, severity ratings, and defensive remediation patches (never generate destructive exploit payloads, and do NOT run <agent_security_scan> on ordinary non-security questions).")
+            appendLine("WEBSITE BUG-HUNTING WORKFLOW:")
+            appendLine("- Step 1: If the user did not provide a website URL or domain, ask them for the target website URL/domain before scanning — never substitute local workspace/app scanning.")
+            appendLine("- Step 2: Run the appropriate website $SECURITY_SCAN_TAG_OPEN tool(s) for the requested website target(s).")
+            appendLine("- Step 3: Deliver a COMPLETE, actionable Website Bug Hunt & Vulnerability Report containing: Executive Summary & Health Score/Grade, Attack Surface & Telemetry Summary, Severity Matrix (CRITICAL/HIGH/MEDIUM/LOW/INFO), and for EVERY confirmed issue: Bug ID, Severity, CWE & OWASP ID, Exact Endpoint/Header/Telemetry Evidence, Root-Cause Analysis, Security Impact, and Concrete Defensive Server/CSP/JS Hardening Patch.")
+            appendLine("- If the user asks to save the report, emit <agent_actions> to write `docs/SECURITY_AUDIT_REPORT.md`.")
+            appendLine("- STRICT SAFETY RULE: All website pentesting is strictly passive and non-intrusive (GET/OPTIONS/RFC metadata/DoH only). Never generate destructive exploit payloads, active SQLi/XSS fuzzing, or brute-force attacks, and do NOT run $SECURITY_SCAN_TAG_OPEN on ordinary non-security questions.")
         }
         if (isChatHint) {
             appendLine("- Note: The current prompt appears conversational or analytical; read files or search the web if needed, then reply clearly in prose without modifying files unless requested.")
@@ -322,9 +333,12 @@ object WorkspaceAgentProtocol {
             "open file", "create ", "build ", "edit ", "modify ", "fix ", "debug", "compile",
             "this code", "my code", "the code", "this project", "my project", "the project",
             "this app", "my app", "current file", "readme", "pentest", "audit",
+            "bug hunt", "bughunt", "find bug", "find bugs", "vulnerability", "vulnerabilities",
+            "security", "sast", "owasp", "cwe", "csp", "dmarc", "spf", "source map",
             "ملف", "ملفات", "مستودع", "جيتهاب", "ارفع", "اسحب", "فرع",
             "عدل", "تعديل", "أنشئ", "انشئ", "احذف", "افتح", "اشرح هذا",
-            "هذا الكود", "الكود الحالي", "هذا المشروع", "مشروعي", "تطبيقي"
+            "هذا الكود", "الكود الحالي", "هذا المشروع", "مشروعي", "تطبيقي",
+            "ثغرة", "ثغرات", "فحص أمني", "تقرير أمني"
         )
         return workspaceHints.any { lower.contains(it) }
     }
@@ -340,7 +354,7 @@ object WorkspaceAgentProtocol {
         appendLine("Answer simple questions directly, concisely, and immediately in the user's exact language without unnecessary preamble.")
         appendLine("LIVE INTERNET ACCESS: If you strictly need live internet search or to fetch a URL, output ONLY $WEB_SEARCH_TAG_OPEN[\"query or https://url\"]$WEB_SEARCH_TAG_CLOSE.")
         if (livePentestingMode) {
-            appendLine("LIVE PENTESTING & SECURITY AUDIT MODE IS ENABLED: ONLY when the user explicitly asks to audit, pentest, inspect, or scan code or a website URL (TLS cert, HTTP headers, cookies, CORS, HTML posture), output $SECURITY_SCAN_TAG_OPEN[\"workspace\" or \"https://target-url.com\"]$SECURITY_SCAN_TAG_CLOSE. Otherwise answer normal questions directly.")
+            appendLine("LIVE PENTESTING & SECURITY AUDIT MODE IS ENABLED (WEBSITE-ONLY NON-INTRUSIVE AUDIT): All pentesting targets EXTERNAL WEBSITES/DOMAINS ONLY (TLS/cipher, CSP/headers/cookies/CORS, JS bundle DOM sinks/postMessage/secrets/routes, RFC metadata, DNS SPF/DMARC/CAA) — NEVER scan the host IDE app or local workspace files. ONLY when the user explicitly asks to audit/pentest a website URL or domain, output $SECURITY_SCAN_TAG_OPEN[\"deep:https://target-url.com\" or \"js:https://target-url.com\" or \"dns:domain.com\" or \"meta:https://target-url.com\"]$SECURITY_SCAN_TAG_CLOSE and produce a structured website bug report with CWE/OWASP IDs and defensive server/JS fixes. If no URL was given, ask for the website URL.")
         }
     }.trim()
 

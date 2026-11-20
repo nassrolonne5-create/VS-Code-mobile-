@@ -8,6 +8,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,17 +43,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.CompareArrows
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -63,9 +69,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.NotificationsNone
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
@@ -88,17 +94,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,6 +128,7 @@ import com.example.data.remote.AiVendorGroup
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.AutoCompletionSuggestion
 import com.example.util.getAppCheckDebugToken
+import kotlinx.coroutines.delay
 
 private val QUICK_DEV_SYMBOLS = listOf(
     "  " to "Tab",
@@ -153,6 +164,7 @@ fun CodeEditorPane(
     isSplitEditorActive: Boolean,
     isDiffModeActive: Boolean,
     isZenModeActive: Boolean,
+    isLivePreviewActive: Boolean = false,
     editorBuffer: String,
     baselineCommittedContent: String,
     cursorLine: Int,
@@ -203,6 +215,10 @@ fun CodeEditorPane(
     onInsertSymbol: (String) -> Unit,
     onSaveNow: () -> Unit,
     onRunActiveCode: () -> Unit,
+    onToggleLivePreview: () -> Unit = {},
+    onOpenLivePreview: () -> Unit = onToggleLivePreview,
+    onOpenWebsitePentest: () -> Unit = {},
+    onFormatDocument: () -> Unit = {},
     onToggleSplitEditor: () -> Unit,
     onToggleDiffMode: () -> Unit,
     onToggleZenMode: () -> Unit,
@@ -227,20 +243,42 @@ fun CodeEditorPane(
     val symbols = remember(editorBuffer) { extractFileSymbols(editorBuffer) }
     var showSymbolOutlineMenu by remember { mutableStateOf(false) }
     var showProjectFilesMenu by remember { mutableStateOf(false) }
-    var isLivePreviewActive by remember(activeFile?.id) { mutableStateOf(false) }
+    var isInlineChatMaximized by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isInlineAiCoderOpen, isWelcomeTabActive, activeFile?.id) {
+        if (!isInlineAiCoderOpen || isWelcomeTabActive || activeFile == null) {
+            isInlineChatMaximized = false
+        }
+    }
+
+    BackHandler(enabled = isInlineChatMaximized) {
+        isInlineChatMaximized = false
+    }
 
     val isHtmlOrWebContent = remember(activeFile?.language, activeFile?.name, editorBuffer) {
         activeFile?.language?.equals("html", ignoreCase = true) == true ||
             activeFile?.name?.endsWith(".html", ignoreCase = true) == true ||
+            activeFile?.name?.endsWith(".htm", ignoreCase = true) == true ||
             editorBuffer.contains("<!DOCTYPE html", ignoreCase = true) ||
             editorBuffer.contains("<html", ignoreCase = true)
     }
+    val workspaceHtmlEntry = remember(allFiles, activeFile) {
+        allFiles.firstOrNull { it.name.equals("index.html", ignoreCase = true) }
+            ?: allFiles.firstOrNull {
+                it.language.equals("html", ignoreCase = true) ||
+                    it.name.endsWith(".html", ignoreCase = true) ||
+                    it.name.endsWith(".htm", ignoreCase = true)
+            }
+    }
+    val canPreviewWeb = isHtmlOrWebContent || workspaceHtmlEntry != null
 
     LaunchedEffect(aiActionStatus) {
         if (aiActionStatus?.startsWith("✓") == true) {
             verticalScrollState.animateScrollTo(0)
         }
     }
+
+    val isFullScreenInlineChat = isInlineChatMaximized && !isWelcomeTabActive && activeFile != null && isInlineAiCoderOpen
 
     Column(
         modifier = modifier
@@ -283,12 +321,42 @@ fun CodeEditorPane(
                 }
             }
 
-            // Right-Side VS Code Editor Action Toolbar (Live Preview for HTML, Run, Diff, AI, New File)
+            // Right-Side VS Code Editor Action Toolbar (Exit Zen, Live Preview for HTML/CSS/JS, Sandbox Run, Diff, AI, New File)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(end = 4.dp)
             ) {
-                if (!isWelcomeTabActive && activeFile != null && isHtmlOrWebContent) {
+                if (isZenModeActive) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .background(Color(0xFF3A2449), RoundedCornerShape(4.dp))
+                            .border(0.5.dp, palette.primaryAccent, RoundedCornerShape(4.dp))
+                            .clickable { onToggleZenMode() }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .testTag("editor_exit_zen_button")
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.FullscreenExit,
+                                contentDescription = "Exit Zen Mode",
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Exit Zen",
+                                color = Color.White,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                if (canPreviewWeb && (!isWelcomeTabActive || isLivePreviewActive)) {
                     Box(
                         modifier = Modifier
                             .padding(end = 4.dp)
@@ -301,7 +369,7 @@ fun CodeEditorPane(
                                 if (isLivePreviewActive) Color.White else Color(0xFF4EC9B0),
                                 RoundedCornerShape(4.dp)
                             )
-                            .clickable { isLivePreviewActive = !isLivePreviewActive }
+                            .clickable { onToggleLivePreview() }
                             .padding(horizontal = 7.dp, vertical = 4.dp)
                             .testTag("editor_toggle_live_preview_button")
                     ) {
@@ -318,16 +386,17 @@ fun CodeEditorPane(
                 }
                 EditorActionIconButton(
                     icon = Icons.Default.PlayArrow,
-                    tooltip = "Run Active Code (F5)",
+                    tooltip = "Run in Cloud Sandbox (F5)",
                     tint = Color(0xFF4EC9B0),
                     isActive = isLivePreviewActive,
                     palette = palette,
                     testTag = "editor_run_code_button",
                     onClick = {
                         if (isHtmlOrWebContent) {
-                            isLivePreviewActive = true
+                            onOpenLivePreview()
+                        } else {
+                            onRunActiveCode()
                         }
-                        onRunActiveCode()
                     }
                 )
                 EditorActionIconButton(
@@ -569,7 +638,8 @@ fun CodeEditorPane(
             }
         }
 
-        // 3. Main Editor Canvas (Welcome Tab OR Git Diff Viewer OR Live HTML WebView Preview OR Primary + Split Code Editor)
+        // 3. Main Editor Canvas (hidden temporarily when Inline AI Chat is expanded to full-screen)
+        if (!isFullScreenInlineChat) {
         if (isWelcomeTabActive || activeFile == null) {
             VsCodeWelcomeTab(
                 isSignedIn = isSignedIn,
@@ -590,6 +660,11 @@ fun CodeEditorPane(
                 onOpenThemes = onOpenThemes,
                 onSelectProject = onSelectProject,
                 onOpenFile = onSelectFileTab,
+                onOpenAiKeysDialog = onOpenAiKeysDialog,
+                connectedAiModelsCount = availableAiModels.size,
+                onOpenLivePreview = onOpenLivePreview,
+                onRunSandbox = onRunActiveCode,
+                onOpenWebsitePentest = onOpenWebsitePentest,
                 modifier = Modifier.weight(1f)
             )
         } else if (isDiffModeActive) {
@@ -601,13 +676,18 @@ fun CodeEditorPane(
                 onCloseDiff = onToggleDiffMode,
                 modifier = Modifier.weight(1f)
             )
-        } else if (isLivePreviewActive && isHtmlOrWebContent) {
+        } else if (isLivePreviewActive && canPreviewWeb) {
+            val previewEntryFile = if (isHtmlOrWebContent) activeFile else workspaceHtmlEntry ?: activeFile
+            val liveWorkspaceFiles = remember(allFiles, activeFile.id, editorBuffer) {
+                allFiles.map { f -> if (f.id == activeFile.id) f.copy(content = editorBuffer) else f }
+            }
+            val liveHtmlContent = if (previewEntryFile.id == activeFile.id) editorBuffer else previewEntryFile.content
             VsCodeLiveHtmlPreviewPane(
-                filePath = activeFile.path,
-                htmlContent = editorBuffer,
-                workspaceFiles = allFiles,
+                filePath = previewEntryFile.path,
+                htmlContent = liveHtmlContent,
+                workspaceFiles = liveWorkspaceFiles,
                 palette = palette,
-                onClosePreview = { isLivePreviewActive = false },
+                onClosePreview = onToggleLivePreview,
                 modifier = Modifier.weight(1f)
             )
         } else {
@@ -615,6 +695,18 @@ fun CodeEditorPane(
             val lineCount = lines.size.coerceAtLeast(1)
             val fontSize = settings.fontSizeSp.toInt().coerceIn(10, 24)
             val lineHeightSp = (fontSize + 6).sp
+
+            val density = LocalDensity.current
+            val lineHeightPx = remember(lineHeightSp, density) { with(density) { lineHeightSp.toPx() } }
+            val verticalPadPx = remember(density) { with(density) { 10.dp.toPx() } }
+            val lineNumbersText = remember(lineCount) {
+                buildString(lineCount * 4) {
+                    for (i in 1..lineCount) {
+                        if (i > 1) append('\n')
+                        append(i)
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier
@@ -627,50 +719,53 @@ fun CodeEditorPane(
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
-                    // VS Code Gutter (Breakpoints + Line Numbers)
-                    Column(
+                    // O(1) Virtualized VS Code Gutter (Breakpoints + Line Numbers)
+                    Box(
                         modifier = Modifier
                             .width(50.dp)
                             .fillMaxHeight()
                             .background(palette.editorBg)
                             .verticalScroll(verticalScrollState)
-                            .padding(vertical = 10.dp, horizontal = 4.dp),
-                        horizontalAlignment = Alignment.End
-                    ) {
-                        for (i in 1..lineCount) {
-                            val isCurrentLine = i == cursorLine
-                            val hasBreakpoint = breakpoints.contains(i)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onToggleBreakpoint(i) }
-                                    .padding(horizontal = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (hasBreakpoint) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFFE51400))
+                            .drawBehind {
+                                if (cursorLine in 1..lineCount) {
+                                    drawRect(
+                                        color = palette.activeLineBg,
+                                        topLeft = Offset(0f, verticalPadPx + (cursorLine - 1) * lineHeightPx),
+                                        size = Size(size.width, lineHeightPx)
+                                    )
+                                }
+                                val dotRadius = 3.5.dp.toPx()
+                                val dotX = 7.dp.toPx()
+                                breakpoints.forEach { bp ->
+                                    if (bp in 1..lineCount) {
+                                        drawCircle(
+                                            color = Color(0xFFE51400),
+                                            radius = dotRadius,
+                                            center = Offset(dotX, verticalPadPx + (bp - 0.5f) * lineHeightPx)
                                         )
                                     }
                                 }
-                                Text(
-                                    text = i.toString(),
-                                    color = if (isCurrentLine) Color(0xFFC6C6C6) else palette.textSecondary,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = fontSize.sp,
-                                    lineHeight = lineHeightSp,
-                                    fontWeight = if (isCurrentLine) FontWeight.Bold else FontWeight.Normal
-                                )
                             }
-                        }
+                            .pointerInput(lineCount, lineHeightPx) {
+                                detectTapGestures { offset ->
+                                    val clickedLine = ((offset.y - verticalPadPx) / lineHeightPx).toInt() + 1
+                                    if (clickedLine in 1..lineCount) {
+                                        onToggleBreakpoint(clickedLine)
+                                    }
+                                }
+                            }
+                            .padding(vertical = 10.dp, horizontal = 6.dp)
+                    ) {
+                        Text(
+                            text = lineNumbersText,
+                            color = palette.textSecondary,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = fontSize.sp,
+                            lineHeight = lineHeightSp,
+                            textAlign = TextAlign.End,
+                            softWrap = false,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
 
                     // 1px Gutter Divider
@@ -767,16 +862,25 @@ fun CodeEditorPane(
         DeveloperSymbolBar(
             palette = palette,
             isAiBarOpen = isInlineAiCoderOpen,
+            isLivePreviewActive = isLivePreviewActive,
+            canPreviewWeb = canPreviewWeb,
             onToggleAiBar = onToggleInlineAiCoder,
+            onToggleLivePreview = onToggleLivePreview,
+            onRunSandbox = onRunActiveCode,
+            onFormatDocument = onFormatDocument,
             onInsertSymbol = onInsertSymbol,
             onOpenCommandPalette = onOpenCommandPalette,
             onOpenTerminal = onOpenTerminal,
             onToggleDiff = onToggleDiffMode,
             onToggleSplit = onToggleSplitEditor
         )
+        }
 
-        // 6. Full-Width Single-Line Bottom AI Prompt Input Bar (38dp height — 100% width for typing, never blocks editor!)
-        AnimatedVisibility(visible = !isWelcomeTabActive && activeFile != null && isInlineAiCoderOpen) {
+        // 6. Full-Width Bottom AI Chat & Prompt Dock (can expand to full-screen height!)
+        AnimatedVisibility(
+            visible = !isWelcomeTabActive && activeFile != null && isInlineAiCoderOpen,
+            modifier = if (isFullScreenInlineChat) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth()
+        ) {
             if (activeFile != null) {
                 BottomAiComposerDock(
                     activeFile = activeFile,
@@ -801,10 +905,16 @@ fun CodeEditorPane(
                     onOpenWorkspaceFileByPath = onOpenWorkspaceFileByPath,
                     onConfirmDeleteFile = onConfirmAgentDeleteFile,
                     onDismissDeleteFile = onDismissAgentDeleteFile,
-                    onCollapseAiBar = onToggleInlineAiCoder,
-                    isHtmlOrWebContent = isHtmlOrWebContent,
-                    onOpenLivePreview = { isLivePreviewActive = true },
-                    appLanguage = appLanguage
+                    onCollapseAiBar = {
+                        isInlineChatMaximized = false
+                        onToggleInlineAiCoder()
+                    },
+                    isMaximized = isFullScreenInlineChat,
+                    onToggleMaximize = { isInlineChatMaximized = !isInlineChatMaximized },
+                    isHtmlOrWebContent = canPreviewWeb,
+                    onOpenLivePreview = onOpenLivePreview,
+                    appLanguage = appLanguage,
+                    modifier = if (isFullScreenInlineChat) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
                 )
             }
         }
@@ -1511,16 +1621,27 @@ private fun BottomAiComposerDock(
     onConfirmDeleteFile: (String, String) -> Unit = { _, _ -> },
     onDismissDeleteFile: (String, String) -> Unit = { _, _ -> },
     onCollapseAiBar: () -> Unit,
+    isMaximized: Boolean = false,
+    onToggleMaximize: () -> Unit = {},
     isHtmlOrWebContent: Boolean = false,
     onOpenLivePreview: () -> Unit = {},
-    appLanguage: String = "en"
+    appLanguage: String = "en",
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var instruction by remember { mutableStateOf("") }
     var isThinkingExpanded by remember { mutableStateOf(false) }
     var isChatThreadExpanded by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var copiedTurnId by remember { mutableStateOf<String?>(null) }
     val chatListState = rememberLazyListState()
+
+    LaunchedEffect(copiedTurnId) {
+        if (copiedTurnId != null) {
+            delay(1800L)
+            copiedTurnId = null
+        }
+    }
     val hasAuthenticatedModels = availableModels.isNotEmpty()
     val activeProvider = selectedProvider?.let { sel ->
         availableModels.find { it.id == sel.id }
@@ -1559,7 +1680,7 @@ private fun BottomAiComposerDock(
         }
     }
 
-    LaunchedEffect(chatMessages.size, isDirectCoding, streamingText.length) {
+    LaunchedEffect(chatMessages.size, isDirectCoding) {
         val totalItems = chatMessages.size + if (isDirectCoding) 1 else 0
         if (totalItems > 0) {
             chatListState.animateScrollToItem(totalItems - 1)
@@ -1567,7 +1688,7 @@ private fun BottomAiComposerDock(
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(palette.sidebarBg)
             .border(width = 0.5.dp, color = palette.borderColor)
@@ -1580,12 +1701,14 @@ private fun BottomAiComposerDock(
                 actionStatus.orEmpty().contains("authenticated", ignoreCase = true) ||
                 actionStatus.orEmpty().contains("مفتاح")
             )
-        val showThreadSection = chatMessages.isNotEmpty() || isDirectCoding || !actionStatus.isNullOrBlank()
+        val showThreadSection = chatMessages.isNotEmpty() || isDirectCoding || !actionStatus.isNullOrBlank() || isMaximized
 
-        AnimatedVisibility(visible = showThreadSection) {
+        AnimatedVisibility(
+            visible = showThreadSection,
+            modifier = if (isMaximized) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth()
+        ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
+                modifier = (if (isMaximized) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                     .background(Color(0xFF1A1D21))
                     .border(width = 0.5.dp, color = if (isErrorStatus) Color(0xFFF48771) else palette.borderColor)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1722,7 +1845,7 @@ private fun BottomAiComposerDock(
                                 )
                             }
                         }
-                        if (isHtmlOrWebContent && !isDirectCoding && !isChatReply && !isErrorStatus) {
+                        if (isHtmlOrWebContent && !isDirectCoding) {
                             Box(
                                 modifier = Modifier
                                     .background(Color(0xFF1E3A20), RoundedCornerShape(3.dp))
@@ -1760,6 +1883,44 @@ private fun BottomAiComposerDock(
                                 )
                             }
                         }
+                        // Full-Screen Expand / Restore Chat Window Button
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .background(
+                                    if (isMaximized) palette.primaryAccent.copy(alpha = 0.25f) else palette.editorBg,
+                                    RoundedCornerShape(4.dp)
+                                )
+                                .border(
+                                    0.6.dp,
+                                    if (isMaximized) palette.primaryAccent else palette.borderColor,
+                                    RoundedCornerShape(4.dp)
+                                )
+                                .clickable { onToggleMaximize() }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                .testTag("inline_chat_maximize_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isMaximized) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                                contentDescription = if (isMaximized) "Restore chat window" else "Expand chat window",
+                                tint = if (isMaximized) palette.primaryAccent else palette.textPrimary,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = if (isMaximized) {
+                                    if (appLanguage == "ar") "تصغير" else "Restore"
+                                } else {
+                                    if (appLanguage == "ar") "تكبير" else "Expand"
+                                },
+                                color = if (isMaximized) palette.primaryAccent else palette.textPrimary,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+
                         if (chatMessages.isNotEmpty() && !isDirectCoding) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1767,7 +1928,7 @@ private fun BottomAiComposerDock(
                                     .background(palette.editorBg, RoundedCornerShape(3.dp))
                                     .border(0.5.dp, palette.borderColor, RoundedCornerShape(3.dp))
                                     .clickable { onClearChatHistory() }
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .padding(horizontal = 5.dp, vertical = 3.dp)
                                     .testTag("inline_new_chat_button")
                             ) {
                                 Icon(
@@ -1786,7 +1947,7 @@ private fun BottomAiComposerDock(
                                     maxLines = 1
                                 )
                             }
-                        } else if (!isDirectCoding) {
+                        } else if (!isDirectCoding && !isMaximized) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "Dismiss AI status",
@@ -1800,25 +1961,32 @@ private fun BottomAiComposerDock(
                 }
 
                 // Scrollable Multi-Turn Messages List
-                if (chatMessages.isNotEmpty()) {
+                if (chatMessages.isNotEmpty() || isDirectCoding) {
                     Spacer(modifier = Modifier.height(4.dp))
                     LazyColumn(
                         state = chatListState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = if (isChatThreadExpanded) 260.dp else 142.dp)
+                        modifier = (if (isMaximized) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().heightIn(max = if (isChatThreadExpanded) 320.dp else 156.dp))
                             .testTag("inline_chat_history_list"),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(chatMessages, key = { it.id }) { turn ->
                             val isUser = turn.role == "user"
+                            val fullCopyableText = remember(turn.content, turn.codeText) {
+                                if (turn.codeText.isNotBlank() && !turn.content.contains(turn.codeText)) {
+                                    "${turn.content}\n\n${turn.codeText}".trim()
+                                } else {
+                                    turn.content.ifBlank { turn.codeText }.trim()
+                                }
+                            }
+                            val isCopied = copiedTurnId == turn.id
+                            val isCodeCopied = copiedTurnId == "${turn.id}_code"
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
                             ) {
                                 Column(
                                     modifier = Modifier
-                                        .fillMaxWidth(if (isUser) 0.86f else 0.96f)
+                                        .fillMaxWidth(if (isUser) 0.86f else 0.98f)
                                         .background(
                                             when {
                                                 isUser -> palette.selectionBg.copy(alpha = 0.72f)
@@ -1854,13 +2022,110 @@ private fun BottomAiComposerDock(
                                             fontSize = 8.5.sp,
                                             fontWeight = FontWeight.Bold
                                         )
-                                        if (turn.timestampLabel.isNotBlank()) {
-                                            Text(
-                                                text = turn.timestampLabel,
-                                                color = palette.textSecondary,
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                fontSize = 7.5.sp
-                                            )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (turn.timestampLabel.isNotBlank()) {
+                                                Text(
+                                                    text = turn.timestampLabel,
+                                                    color = palette.textSecondary,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontSize = 7.5.sp
+                                                )
+                                            }
+                                            if (fullCopyableText.isNotBlank()) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (isCopied) Color(0xFF173628) else palette.sidebarBg,
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .border(
+                                                            0.5.dp,
+                                                            if (isCopied) Color(0xFF4EC9B0) else palette.borderColor,
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .clickable {
+                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                            cm?.setPrimaryClip(ClipData.newPlainText("CodePulse AI Message", fullCopyableText))
+                                                            copiedTurnId = turn.id
+                                                            Toast.makeText(
+                                                                context,
+                                                                if (appLanguage == "ar") "✓ تم نسخ الرد إلى الحافظة" else "✓ Copied response to clipboard",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        .testTag("inline_copy_turn_${turn.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                                        contentDescription = if (appLanguage == "ar") "نسخ الرد" else "Copy message",
+                                                        tint = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(3.dp))
+                                                    Text(
+                                                        text = if (isCopied) {
+                                                            if (appLanguage == "ar") "تم النسخ" else "Copied"
+                                                        } else {
+                                                            if (appLanguage == "ar") "نسخ" else "Copy"
+                                                        },
+                                                        color = if (isCopied) Color(0xFF4EC9B0) else palette.textSecondary,
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                            if (!isUser && turn.codeText.isNotBlank()) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (isCodeCopied) Color(0xFF173628) else palette.sidebarBg,
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .border(
+                                                            0.5.dp,
+                                                            if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent.copy(alpha = 0.6f),
+                                                            RoundedCornerShape(4.dp)
+                                                        )
+                                                        .clickable {
+                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                            cm?.setPrimaryClip(ClipData.newPlainText("CodePulse AI Code", turn.codeText))
+                                                            copiedTurnId = "${turn.id}_code"
+                                                            Toast.makeText(
+                                                                context,
+                                                                if (appLanguage == "ar") "✓ تم نسخ الكود" else "✓ Copied code",
+                                                                Toast.LENGTH_SHORT
+                                                            ).show()
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        .testTag("inline_copy_code_${turn.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isCodeCopied) Icons.Default.Check else Icons.Default.Code,
+                                                        contentDescription = if (appLanguage == "ar") "نسخ الكود" else "Copy code",
+                                                        tint = if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent,
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(3.dp))
+                                                    Text(
+                                                        text = if (isCodeCopied) {
+                                                            if (appLanguage == "ar") "نُسخ" else "Copied"
+                                                        } else {
+                                                            if (appLanguage == "ar") "الكود" else "Code"
+                                                        },
+                                                        color = if (isCodeCopied) Color(0xFF4EC9B0) else palette.primaryAccent,
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     Spacer(modifier = Modifier.height(2.dp))
@@ -1916,12 +2181,14 @@ private fun BottomAiComposerDock(
                                             }
                                         }
                                     }
-                                    Text(
-                                        text = turn.content,
-                                        color = if (turn.isError) Color(0xFFF48771) else palette.textPrimary,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = turn.content,
+                                            color = if (turn.isError) Color(0xFFF48771) else palette.textPrimary,
+                                            fontSize = if (isMaximized) 12.5.sp else 11.sp,
+                                            lineHeight = if (isMaximized) 18.sp else 15.sp
+                                        )
+                                    }
 
                                     if (turn.agentBadges.isNotEmpty()) {
                                         Spacer(modifier = Modifier.height(4.dp))
@@ -2092,12 +2359,14 @@ private fun BottomAiComposerDock(
                                             )
                                         }
                                         Spacer(modifier = Modifier.height(3.dp))
-                                        Text(
-                                            text = streamingText,
-                                            color = palette.textPrimary,
-                                            fontSize = 11.sp,
-                                            lineHeight = 15.sp
-                                        )
+                                        SelectionContainer {
+                                            Text(
+                                                text = streamingText,
+                                                color = palette.textPrimary,
+                                                fontSize = if (isMaximized) 12.5.sp else 11.sp,
+                                                lineHeight = if (isMaximized) 18.sp else 15.sp
+                                            )
+                                        }
                                     }
                                 } else {
                                     Row(
@@ -2122,6 +2391,25 @@ private fun BottomAiComposerDock(
                                 }
                             }
                         }
+                    }
+                } else if (isMaximized) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (appLanguage == "ar") {
+                                "ابدأ المحادثة مع الذكاء الاصطناعي أدناه. يمكنك نسخ أي إجابة أو تحديد أي جزء من النص بحرية."
+                            } else {
+                                "Start chatting with AI below. You can copy any reply with one tap or select any text freely."
+                            },
+                            color = palette.textSecondary,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
 
@@ -2533,7 +2821,7 @@ private fun BottomAiComposerDock(
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.Default.Send,
+                        imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send to AI",
                         tint = if (canSendPrompt && hasAuthenticatedModels) Color.White else palette.textSecondary,
                         modifier = Modifier.size(13.dp)
@@ -2541,7 +2829,32 @@ private fun BottomAiComposerDock(
                 }
             }
 
-            // 3. Collapse AI Bar Button (Hides the AI bar into the 22dp symbol strip when coding with keyboard)
+            // 3. Expand / Restore Chat Window Button (Always accessible even before first message!)
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .background(
+                        if (isMaximized) palette.primaryAccent.copy(alpha = 0.22f) else palette.editorBg,
+                        RoundedCornerShape(5.dp)
+                    )
+                    .border(
+                        0.5.dp,
+                        if (isMaximized) palette.primaryAccent else palette.borderColor,
+                        RoundedCornerShape(5.dp)
+                    )
+                    .clickable { onToggleMaximize() }
+                    .testTag("inline_composer_maximize_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isMaximized) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                    contentDescription = if (isMaximized) "Restore Chat Window" else "Expand Chat Window",
+                    tint = if (isMaximized) palette.primaryAccent else palette.textSecondary,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+
+            // 4. Collapse AI Bar Button (Hides the AI bar into the 22dp symbol strip when coding with keyboard)
             Box(
                 modifier = Modifier
                     .size(22.dp)
@@ -2781,6 +3094,9 @@ private fun SecondarySplitEditorPane(
                 )
             }
         }
+        val highlightedSplitText = remember(file.content, palette.id) {
+            highlightCode(file.content, palette)
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -2788,7 +3104,7 @@ private fun SecondarySplitEditorPane(
                 .padding(10.dp)
         ) {
             Text(
-                text = highlightCode(file.content, palette),
+                text = highlightedSplitText,
                 fontFamily = JetBrainsMonoFontFamily,
                 fontSize = fontSize.sp,
                 lineHeight = (fontSize + 6).sp
@@ -3015,7 +3331,12 @@ private fun InlineCompletionCard(
 private fun DeveloperSymbolBar(
     palette: IdeThemePalette,
     isAiBarOpen: Boolean,
+    isLivePreviewActive: Boolean,
+    canPreviewWeb: Boolean,
     onToggleAiBar: () -> Unit,
+    onToggleLivePreview: () -> Unit,
+    onRunSandbox: () -> Unit,
+    onFormatDocument: () -> Unit,
     onInsertSymbol: (String) -> Unit,
     onOpenCommandPalette: () -> Unit,
     onOpenTerminal: () -> Unit,
@@ -3044,6 +3365,17 @@ private fun DeveloperSymbolBar(
             QuickShortcutKeyChip(label = "> Cmd", accent = false, palette = palette, onClick = onOpenCommandPalette)
         }
         item {
+            QuickShortcutKeyChip(
+                label = if (isLivePreviewActive) "</> Code" else if (canPreviewWeb) "🌐 Preview" else "🌐 Preview",
+                accent = isLivePreviewActive,
+                palette = palette,
+                onClick = onToggleLivePreview
+            )
+        }
+        item {
+            QuickShortcutKeyChip(label = "▶ Sandbox", accent = false, palette = palette, onClick = onRunSandbox)
+        }
+        item {
             QuickShortcutKeyChip(label = "Term", accent = false, palette = palette, onClick = onOpenTerminal)
         }
         item {
@@ -3051,6 +3383,9 @@ private fun DeveloperSymbolBar(
         }
         item {
             QuickShortcutKeyChip(label = "Split", accent = false, palette = palette, onClick = onToggleSplit)
+        }
+        item {
+            QuickShortcutKeyChip(label = "Fmt", accent = false, palette = palette, onClick = onFormatDocument)
         }
         items(QUICK_DEV_SYMBOLS) { (insertText, label) ->
             QuickShortcutKeyChip(
@@ -3139,7 +3474,7 @@ fun IdeStatusBar(
     cursorLine: Int,
     cursorColumn: Int,
     problems: List<IdeProblem>,
-    activeAiBadge: String,
+    activeAiBadge: String?,
     isOfflineMode: Boolean,
     hasPendingWrites: Boolean,
     palette: IdeThemePalette,
@@ -3278,29 +3613,31 @@ fun IdeStatusBar(
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            // Status Bar Active AI Model Switcher Chip
-            Row(
-                modifier = Modifier
-                    .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(2.dp))
-                    .clickable { onCycleAiModel() }
-                    .padding(horizontal = 5.dp, vertical = 1.dp)
-                    .testTag("status_bar_ai_model_button"),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = "Switch AI Model",
-                    tint = Color.White,
-                    modifier = Modifier.size(10.dp)
-                )
-                Spacer(modifier = Modifier.width(3.dp))
-                Text(
-                    text = activeAiBadge,
-                    color = Color.White,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            // Status Bar Active AI Model Switcher Chip (only shown once an AI model is connected; Connect AI lives prominently on the Welcome banner)
+            if (!activeAiBadge.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(2.dp))
+                        .clickable { onCycleAiModel() }
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                        .testTag("status_bar_ai_model_button"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = "Switch AI Model",
+                        tint = Color.White,
+                        modifier = Modifier.size(10.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = activeAiBadge,
+                        color = Color.White,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
             Row(
                 modifier = Modifier

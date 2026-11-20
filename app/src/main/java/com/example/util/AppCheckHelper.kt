@@ -60,15 +60,15 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             }
 
             if (effectiveSecret != existingSecret) {
-                // CRITICAL: MUST use commit() instead of apply() so the secret is written
-                // synchronously before DebugAppCheckProviderFactory reads it.
+                // apply() updates the in-memory SharedPreferences map synchronously before returning
+                // so DebugAppCheckProviderFactory reads it immediately without blocking the Main thread on fsync.
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, effectiveSecret)
-                    .commit()
+                    .apply()
                 context.getSharedPreferences("com.google.firebase.appcheck.store.$persistenceKey", Context.MODE_PRIVATE)
                     .edit()
                     .clear()
-                    .commit()
+                    .apply()
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
@@ -116,7 +116,7 @@ fun getAppCheckDebugToken(context: Context): String? {
             existing
         } else if (BuildConfig.DEBUG) {
             val generated = UUID.randomUUID().toString()
-            prefs.edit().putString(DEBUG_SECRET_KEY, generated).commit()
+            prefs.edit().putString(DEBUG_SECRET_KEY, generated).apply()
             generated
         } else {
             null
@@ -132,24 +132,24 @@ fun setAppCheckDebugToken(context: Context, token: String): Boolean {
             FirebaseApp.initializeApp(context)
         }
         val persistenceKey = FirebaseApp.getInstance().persistenceKey
-        val debugSaved = context.getSharedPreferences(
+        context.getSharedPreferences(
             "$DEBUG_STORE_PREFIX$persistenceKey",
             Context.MODE_PRIVATE
         ).edit()
             .putString(DEBUG_SECRET_KEY, clean)
-            .commit()
+            .apply()
         context.getSharedPreferences(
             "com.google.firebase.appcheck.store.$persistenceKey",
             Context.MODE_PRIVATE
         ).edit()
             .clear()
-            .commit()
+            .apply()
         if (BuildConfig.DEBUG) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
         }
-        debugSaved
+        true
     }.getOrDefault(false)
 }
 

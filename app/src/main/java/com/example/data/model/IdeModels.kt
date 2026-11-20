@@ -119,7 +119,12 @@ data class IdeProblem(
     val column: Int,
     val severity: String, // "error", "warning", "info"
     val message: String,
-    val code: String
+    val code: String,
+    val cweId: String = "",
+    val owaspCategory: String = "",
+    val fixSuggestion: String = "",
+    val quickFixCode: String = "",
+    val source: String = "Diagnostics"
 )
 
 data class TerminalEntry(
@@ -256,16 +261,21 @@ object BuiltInExtensions {
     )
 }
 
-fun extractFileSymbols(content: String): List<CodeSymbol> {
-    val symbols = mutableListOf<CodeSymbol>()
-    val lines = content.lines()
-    val classRegex = Regex("^\\s*(?:data\\s+|sealed\\s+|abstract\\s+|export\\s+)?(class|interface|object|enum|struct|impl)\\s+([A-Za-z0-9_]+)")
-    val funRegex = Regex("^\\s*(?:suspend\\s+|private\\s+|public\\s+|override\\s+|async\\s+|export\\s+)?(fun|def|function|fn)\\s+([A-Za-z0-9_]+)\\s*\\(([^)]*)\\)")
-    val propRegex = Regex("^\\s*(?:private\\s+|public\\s+|const\\s+)?(val|var|const|let)\\s+([A-Za-z0-9_]+)")
+private val SYMBOL_CLASS_REGEX = Regex("^\\s*(?:data\\s+|sealed\\s+|abstract\\s+|export\\s+)?(class|interface|object|enum|struct|impl)\\s+([A-Za-z0-9_]+)")
+private val SYMBOL_FUN_REGEX = Regex("^\\s*(?:suspend\\s+|private\\s+|public\\s+|override\\s+|async\\s+|export\\s+)?(fun|def|function|fn)\\s+([A-Za-z0-9_]+)\\s*\\(([^)\\n]{0,120})\\)")
+private val SYMBOL_PROP_REGEX = Regex("^\\s*(?:private\\s+|public\\s+|const\\s+)?(val|var|const|let)\\s+([A-Za-z0-9_]+)")
 
-    for ((idx, line) in lines.withIndex()) {
+fun extractFileSymbols(content: String): List<CodeSymbol> {
+    if (content.isBlank()) return emptyList()
+    val symbols = mutableListOf<CodeSymbol>()
+    var idx = 0
+    for (line in content.lineSequence()) {
+        if (idx >= 1_000 || symbols.size >= 200) break
         val lineNum = idx + 1
-        val classMatch = classRegex.find(line)
+        idx++
+        if (line.isBlank() || line.length > 300) continue
+
+        val classMatch = SYMBOL_CLASS_REGEX.find(line)
         if (classMatch != null) {
             val kindKeyword = classMatch.groupValues[1]
             val name = classMatch.groupValues[2]
@@ -279,7 +289,7 @@ fun extractFileSymbols(content: String): List<CodeSymbol> {
             )
             continue
         }
-        val funMatch = funRegex.find(line)
+        val funMatch = SYMBOL_FUN_REGEX.find(line)
         if (funMatch != null) {
             val name = funMatch.groupValues[2]
             val params = funMatch.groupValues[3].take(28)
@@ -293,7 +303,7 @@ fun extractFileSymbols(content: String): List<CodeSymbol> {
             )
             continue
         }
-        val propMatch = propRegex.find(line)
+        val propMatch = SYMBOL_PROP_REGEX.find(line)
         if (propMatch != null && !line.trimStart().startsWith("//")) {
             val name = propMatch.groupValues[2]
             symbols.add(
@@ -314,17 +324,29 @@ fun analyzeWorkspaceProblems(
     activeFileId: String?,
     activeBuffer: String
 ): List<IdeProblem> {
+    if (files.isEmpty()) return emptyList()
     val problems = mutableListOf<IdeProblem>()
-    for (file in files) {
+    for (file in files.take(40)) {
+        if (problems.size >= 200) break
         val content = if (file.id == activeFileId) activeBuffer else file.content
-        val lines = content.lines()
+        if (content.isEmpty()) continue
         var openBraces = 0
         var openParens = 0
+        var lineCount = 0
 
-        for ((index, line) in lines.withIndex()) {
-            val lineNum = index + 1
-            openBraces += line.count { it == '{' } - line.count { it == '}' }
-            openParens += line.count { it == '(' } - line.count { it == ')' }
+        for (line in content.lineSequence()) {
+            if (lineCount >= 1_500 || problems.size >= 200) break
+            lineCount++
+            val lineNum = lineCount
+
+            for (ch in line) {
+                when (ch) {
+                    '{' -> openBraces++
+                    '}' -> openBraces--
+                    '(' -> openParens++
+                    ')' -> openParens--
+                }
+            }
 
             if (line.contains("TODO", ignoreCase = false) || line.contains("FIXME", ignoreCase = false)) {
                 problems.add(
@@ -341,7 +363,7 @@ fun analyzeWorkspaceProblems(
                     )
                 )
             }
-            if (line.length > 120) {
+            if (line.length > 120 && problems.size < 200) {
                 problems.add(
                     IdeProblem(
                         id = "${file.id}_len_$lineNum",
@@ -356,7 +378,7 @@ fun analyzeWorkspaceProblems(
                     )
                 )
             }
-            if (line.contains("catch (e: Exception) {}") || line.contains("except Exception: pass")) {
+            if (problems.size < 200 && (line.contains("catch (e: Exception) {}") || line.contains("except Exception: pass"))) {
                 problems.add(
                     IdeProblem(
                         id = "${file.id}_empty_catch_$lineNum",
@@ -367,20 +389,22 @@ fun analyzeWorkspaceProblems(
                         column = 1,
                         severity = "warning",
                         message = "Empty exception catch block swallows runtime failures",
-                        code = "no-empty-catch"
+                        code = "no-empty-catch",
+                        cweId = "CWE-390",
+                        fixSuggestion = "Log the exception with context or rethrow CancellationException / fatal errors instead of leaving the catch block empty."
                     )
                 )
             }
         }
 
-        if (openBraces != 0) {
+        if (openBraces != 0 && problems.size < 200) {
             problems.add(
                 IdeProblem(
                     id = "${file.id}_brace_mismatch",
                     fileId = file.id,
                     fileName = file.name,
                     filePath = file.path,
-                    line = lines.size.coerceAtLeast(1),
+                    line = lineCount.coerceAtLeast(1),
                     column = 1,
                     severity = "error",
                     message = if (openBraces > 0) {
@@ -392,14 +416,14 @@ fun analyzeWorkspaceProblems(
                 )
             )
         }
-        if (openParens != 0) {
+        if (openParens != 0 && problems.size < 200) {
             problems.add(
                 IdeProblem(
                     id = "${file.id}_paren_mismatch",
                     fileId = file.id,
                     fileName = file.name,
                     filePath = file.path,
-                    line = lines.size.coerceAtLeast(1),
+                    line = lineCount.coerceAtLeast(1),
                     column = 1,
                     severity = "error",
                     message = "Unbalanced parentheses '(' and ')' in ${file.name}",

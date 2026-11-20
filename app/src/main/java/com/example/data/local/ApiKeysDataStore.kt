@@ -8,10 +8,12 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 private const val DATASTORE_NAME = "codepulse_ai_keys_datastore"
 private const val LEGACY_PREFS_NAME = "codepulse_ai_provider_keys"
@@ -90,18 +92,18 @@ object ApiKeysDataStore {
             .map { prefs -> prefs.toStoredCredentials() }
     }
 
-    suspend fun readCredentials(context: Context): StoredAiCredentials {
+    suspend fun readCredentials(context: Context): StoredAiCredentials = withContext(Dispatchers.IO) {
         migrateLegacySharedPrefsIfNeeded(context)
         val stored = observeCredentials(context).first()
         val pentestOverride = inMemoryLivePentestingOverride
         val forceModelOverride = inMemoryForceGoogleModelOverride
-        return stored.copy(
+        stored.copy(
             livePentestingEnabled = pentestOverride ?: stored.livePentestingEnabled,
             forceSelectedGoogleModel = forceModelOverride ?: stored.forceSelectedGoogleModel
         )
     }
 
-    suspend fun saveGoogleCredentials(context: Context, apiKey: String, modelsJson: String) {
+    suspend fun saveGoogleCredentials(context: Context, apiKey: String, modelsJson: String) = withContext(Dispatchers.IO) {
         val clean = apiKey.trim()
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_GOOGLE_API_KEY] = clean
@@ -112,7 +114,7 @@ object ApiKeysDataStore {
         }
     }
 
-    suspend fun clearGoogleCredentials(context: Context) {
+    suspend fun clearGoogleCredentials(context: Context) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs.remove(KEY_GOOGLE_API_KEY)
             prefs.remove(KEY_GOOGLE_MODELS_JSON)
@@ -124,7 +126,7 @@ object ApiKeysDataStore {
         apiKey: String,
         modelsJson: String,
         baseUrl: String = DEFAULT_ANTHROPIC_BASE_URL
-    ) {
+    ) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_ANTHROPIC_API_KEY] = apiKey.trim()
             prefs[KEY_ANTHROPIC_MODELS_JSON] = modelsJson
@@ -132,7 +134,7 @@ object ApiKeysDataStore {
         }
     }
 
-    suspend fun clearAnthropicCredentials(context: Context) {
+    suspend fun clearAnthropicCredentials(context: Context) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs.remove(KEY_ANTHROPIC_API_KEY)
             prefs.remove(KEY_ANTHROPIC_MODELS_JSON)
@@ -140,14 +142,14 @@ object ApiKeysDataStore {
         }
     }
 
-    suspend fun saveDeepSeekCredentials(context: Context, apiKey: String, modelsJson: String) {
+    suspend fun saveDeepSeekCredentials(context: Context, apiKey: String, modelsJson: String) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_DEEPSEEK_API_KEY] = apiKey.trim()
             prefs[KEY_DEEPSEEK_MODELS_JSON] = modelsJson
         }
     }
 
-    suspend fun clearDeepSeekCredentials(context: Context) {
+    suspend fun clearDeepSeekCredentials(context: Context) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs.remove(KEY_DEEPSEEK_API_KEY)
             prefs.remove(KEY_DEEPSEEK_MODELS_JSON)
@@ -159,7 +161,7 @@ object ApiKeysDataStore {
         token: String,
         username: String,
         defaultRepo: String = ""
-    ) {
+    ) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_GITHUB_TOKEN] = token.trim()
             prefs[KEY_GITHUB_USERNAME] = username.trim()
@@ -169,48 +171,48 @@ object ApiKeysDataStore {
         }
     }
 
-    suspend fun saveGitHubRepo(context: Context, repoSlug: String) {
+    suspend fun saveGitHubRepo(context: Context, repoSlug: String) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_GITHUB_REPO] = repoSlug.trim()
         }
     }
 
-    suspend fun clearGitHubCredentials(context: Context) {
+    suspend fun clearGitHubCredentials(context: Context) = withContext(Dispatchers.IO) {
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs.remove(KEY_GITHUB_TOKEN)
             prefs.remove(KEY_GITHUB_USERNAME)
         }
     }
 
-    suspend fun saveAppLanguage(context: Context, languageCode: String) {
+    suspend fun saveAppLanguage(context: Context, languageCode: String) = withContext(Dispatchers.IO) {
         val clean = if (languageCode.lowercase().startsWith("ar")) "ar" else "en"
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_APP_LANGUAGE] = clean
         }
     }
 
-    suspend fun saveLivePentestingMode(context: Context, enabled: Boolean) {
+    suspend fun saveLivePentestingMode(context: Context, enabled: Boolean) = withContext(Dispatchers.IO) {
         inMemoryLivePentestingOverride = enabled
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_LIVE_PENTESTING_MODE] = if (enabled) "true" else "false"
         }
     }
 
-    suspend fun saveForceSelectedGoogleModel(context: Context, enabled: Boolean) {
+    suspend fun saveForceSelectedGoogleModel(context: Context, enabled: Boolean) = withContext(Dispatchers.IO) {
         inMemoryForceGoogleModelOverride = enabled
         context.applicationContext.apiKeysDataStore.edit { prefs ->
             prefs[KEY_FORCE_SELECTED_GOOGLE_MODEL] = if (enabled) "true" else "false"
         }
     }
 
-    suspend fun clearAll(context: Context) {
+    suspend fun clearAll(context: Context) = withContext(Dispatchers.IO) {
         inMemoryLivePentestingOverride = null
         inMemoryForceGoogleModelOverride = null
         context.applicationContext.apiKeysDataStore.edit { it.clear() }
         context.applicationContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .clear()
-            .commit()
+            .apply()
     }
 
     private suspend fun migrateLegacySharedPrefsIfNeeded(context: Context) {
@@ -243,7 +245,7 @@ object ApiKeysDataStore {
                 prefs[KEY_APP_LANGUAGE] = if (legacyLang.lowercase().startsWith("ar")) "ar" else "en"
             }
         }
-        legacy.edit().clear().commit()
+        legacy.edit().clear().apply()
     }
 
     private fun Preferences.toStoredCredentials(): StoredAiCredentials {

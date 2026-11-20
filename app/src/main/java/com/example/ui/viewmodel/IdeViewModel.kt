@@ -4,12 +4,15 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.PersistedWorkspaceState
+import com.example.data.local.WorkspaceLocalPersistence
 import com.example.data.model.BottomPanelTab
 import com.example.data.model.BuiltInExtensions
 import com.example.data.model.CodeFile
 import com.example.data.model.CodeSnippet
 import com.example.data.model.CollabEvent
 import com.example.data.model.CommitRecord
+import com.example.data.model.IdeProblem
 import com.example.data.model.IdeThemePalette
 import com.example.data.model.IdeThemes
 import com.example.data.model.Project
@@ -31,6 +34,8 @@ import com.example.data.remote.AiWorkspaceSnapshot
 import com.example.data.remote.MultiModelAiClient
 import com.example.data.remote.PendingAgentFileDeletion
 import com.example.data.remote.ProviderAuthStatus
+import com.example.data.remote.SecurityAuditEngine
+import com.example.data.remote.SecurityScanResult
 import com.example.data.remote.WorkspaceAgentProtocol
 import com.example.data.repository.WorkspaceRepository
 import com.example.ui.components.extractAllFolderPaths
@@ -39,6 +44,7 @@ import com.example.util.getAppCheckDebugToken
 import com.example.util.probeAppCheckTokenStatus
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,6 +52,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -54,9 +61,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -100,7 +111,7 @@ enum class IdeActivityTab {
     THEMES_SETTINGS
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class IdeViewModel(
     private val appContext: Context,
     private val repository: WorkspaceRepository,
@@ -162,9 +173,17 @@ class IdeViewModel(
     private val _gitHubStatusMessage = MutableStateFlow<String?>(null)
     val gitHubStatusMessage: StateFlow<String?> = _gitHubStatusMessage.asStateFlow()
 
-    // Live Pentesting & Security Audit Mode State
+    // Live Pentesting & Bug-Hunting Security Audit Mode State
     private val _isLivePentestingEnabled = MutableStateFlow(false)
     val isLivePentestingEnabled: StateFlow<Boolean> = _isLivePentestingEnabled.asStateFlow()
+
+    private val _lastSecurityAuditReport = MutableStateFlow<String?>(null)
+    val lastSecurityAuditReport: StateFlow<String?> = _lastSecurityAuditReport.asStateFlow()
+
+    // Recursive CWE & Advanced SQL Vulnerability Scanner State
+    private val _manualDirectoryScanProblems = MutableStateFlow<List<IdeProblem>>(emptyList())
+    private val _lastVulnScanSummary = MutableStateFlow("")
+    val lastVulnScanSummary: StateFlow<String> = _lastVulnScanSummary.asStateFlow()
 
     // Strict Force Selected Google Model State (disables auto-fallback to other Google models)
     private val _isForceSelectedGoogleModel = MutableStateFlow(false)
@@ -174,10 +193,11 @@ class IdeViewModel(
 
     init {
         viewModelScope.launch {
-            MultiModelAiClient.loadSavedKeys(appContext)
-            _appLanguage.value = MultiModelAiClient.runtimeAppLanguage
+            val stored = withContext(Dispatchers.IO) {
+                MultiModelAiClient.loadSavedKeys(appContext)
+            }
+            _appLanguage.value = stored.appLanguage
             refreshAiModelState(preferVerifiedDirectOnStartup = !hasUserSelectedProvider)
-            val stored = com.example.data.local.ApiKeysDataStore.readCredentials(appContext)
             _githubToken.value = stored.githubToken
             _githubUsername.value = stored.githubUsername
             _githubRepoSlug.value = stored.githubRepo
@@ -185,8 +205,11 @@ class IdeViewModel(
             _isForceSelectedGoogleModel.value = stored.forceSelectedGoogleModel
             MultiModelAiClient.setForceSelectedGoogleModel(stored.forceSelectedGoogleModel)
             if (stored.githubToken.isNotBlank()) {
-                com.example.data.remote.GitHubSyncClient.fetchUserRepositories(stored.githubToken)
-                    .onSuccess { _githubUserRepos.value = it }
+                launch(Dispatchers.IO) {
+                    delay(500L)
+                    com.example.data.remote.GitHubSyncClient.fetchUserRepositories(stored.githubToken)
+                        .onSuccess { _githubUserRepos.value = it }
+                }
             }
         }
     }
@@ -224,6 +247,9 @@ class IdeViewModel(
 
     private val _isZenModeActive = MutableStateFlow(false)
     val isZenModeActive: StateFlow<Boolean> = _isZenModeActive.asStateFlow()
+
+    private val _isLivePreviewActive = MutableStateFlow(false)
+    val isLivePreviewActive: StateFlow<Boolean> = _isLivePreviewActive.asStateFlow()
 
     private val _isCommandPaletteOpen = MutableStateFlow(false)
     val isCommandPaletteOpen: StateFlow<Boolean> = _isCommandPaletteOpen.asStateFlow()
@@ -318,7 +344,22 @@ class IdeViewModel(
     )
     val terminalHistory: StateFlow<List<TerminalEntry>> = _terminalHistory.asStateFlow()
 
-    // Local fallback files when unauthenticated so the user can test the full VS Code editor before signing in
+    // Durable local projects & files (persisted atomically to disk so work & projects survive app exit)
+    private val _localProjects = MutableStateFlow<List<Project>>(
+        listOf(
+            Project(
+                id = "local_workspace",
+                ownerName = "Developer",
+                name = "CodePulse Workspace",
+                description = "Saved local coding studio workspace",
+                branch = "main",
+                language = "Kotlin",
+                shareCode = "LOCAL",
+                collaboratorSummary = "Saved on device"
+            )
+        )
+    )
+
     private val _localScratchFiles = MutableStateFlow<List<CodeFile>>(
         listOf(
             CodeFile(
@@ -495,20 +536,12 @@ class IdeViewModel(
                     emit(DataUiState.Error(rootError.message ?: "Failed to load projects"))
                 }
         } else {
-            flowOf<DataUiState<List<Project>>>(
-                DataUiState.Success(
-                    listOf(
-                        Project(
-                            id = "local_workspace",
-                            name = "vscode-local-preview",
-                            description = "Local workspace preview (Sign in to sync with Cloud Firestore)",
-                            branch = "main",
-                            language = "Kotlin",
-                            shareCode = "LOCAL"
-                        )
-                    )
-                )
-            )
+            _localProjects.map<List<Project>, DataUiState<List<Project>>> { projects ->
+                if (projects.isNotEmpty() && (_selectedProjectId.value == null || projects.none { it.id == _selectedProjectId.value })) {
+                    _selectedProjectId.value = projects.first().id
+                }
+                DataUiState.Success(projects)
+            }
         }
         ).stateIn(
             scope = viewModelScope,
@@ -540,9 +573,16 @@ class IdeViewModel(
                 }
             }
         } else {
-            _localScratchFiles.map<List<CodeFile>, DataUiState<List<CodeFile>>> { files ->
-                handleIncomingFilesList(files)
-                DataUiState.Success(files)
+            combine(_selectedProjectId, _localProjects, _localScratchFiles) { selectedId, projects, allLocalFiles ->
+                val effectiveProjectId = selectedId
+                    ?.takeIf { id -> projects.any { it.id == id } }
+                    ?: projects.firstOrNull()?.id
+                    ?: "local_workspace"
+                val projectFiles = allLocalFiles.filter {
+                    it.projectId == effectiveProjectId || (effectiveProjectId == "local_workspace" && it.projectId.isBlank())
+                }
+                handleIncomingFilesList(projectFiles)
+                DataUiState.Success(projectFiles) as DataUiState<List<CodeFile>>
             }
         }
         ).stateIn(
@@ -551,12 +591,75 @@ class IdeViewModel(
             initialValue = DataUiState.Loading
         )
 
+    private data class WorkspaceDiagnosticInput(
+        val files: List<CodeFile>,
+        val activeId: String?,
+        val buffer: String,
+        val manualDiskProblems: List<IdeProblem>
+    )
+
+    internal fun computeCombinedWorkspaceProblems(
+        files: List<CodeFile>,
+        activeId: String?,
+        buffer: String,
+        manualDiskProblems: List<IdeProblem> = emptyList()
+    ): List<IdeProblem> {
+        val syntaxProblems = analyzeWorkspaceProblems(files, activeId, buffer)
+        val vulnReport = SecurityAuditEngine.scanWorkspaceFilesToProblems(
+            files = files,
+            activeFileId = activeId,
+            activeBuffer = buffer
+        )
+        val vulnKeys = vulnReport.problems.mapTo(hashSetOf()) { "${it.filePath}:${it.line}:${it.cweId}" }
+        val filteredSyntax = syntaxProblems.filterNot { prob ->
+            prob.cweId == "CWE-390" && vulnKeys.contains("${prob.filePath}:${prob.line}:CWE-390")
+        }
+        val extraDisk = manualDiskProblems.filterNot { prob ->
+            vulnKeys.contains("${prob.filePath}:${prob.line}:${prob.cweId.ifBlank { prob.code }}")
+        }
+        return (vulnReport.problems + filteredSyntax + extraDisk)
+            .distinctBy { "${it.filePath}:${it.line}:${it.cweId.ifBlank { it.code }}:${it.message}" }
+            .sortedWith(
+                compareBy<IdeProblem>(
+                    { when (it.severity) { "error" -> 0; "warning" -> 1; else -> 2 } },
+                    { it.filePath.lowercase() },
+                    { it.line }
+                )
+            )
+    }
+
+    // Off-main debounced workspace syntax + CWE & Advanced SQL vulnerability diagnostics
+    val problemsState: StateFlow<List<IdeProblem>> = combine(
+        filesState,
+        _activeFileId,
+        _editorBuffer,
+        _manualDirectoryScanProblems
+    ) { filesUi, activeId, buffer, manualDiskProblems ->
+        val files = (filesUi as? DataUiState.Success<List<CodeFile>>)?.data.orEmpty()
+        WorkspaceDiagnosticInput(files, activeId, buffer, manualDiskProblems)
+    }
+        .debounce(200L)
+        .mapLatest { (files, activeId, buffer, manualDiskProblems) ->
+            computeCombinedWorkspaceProblems(files, activeId, buffer, manualDiskProblems)
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = emptyList()
+        )
+
     private fun handleIncomingFilesList(files: List<CodeFile>) {
+        if (isHydratingPersistence) return
         if (files.isNotEmpty()) {
-            _expandedFolders.value = _expandedFolders.value + extractAllFolderPaths(
+            val extractedFolders = extractAllFolderPaths(
                 files = files,
                 customFolders = _customFolders.value
             )
+            val currentExpanded = _expandedFolders.value
+            if (!currentExpanded.containsAll(extractedFolders)) {
+                _expandedFolders.value = currentExpanded + extractedFolders
+            }
             val currentActive = _activeFileId.value
             if (currentActive == null || files.none { it.id == currentActive }) {
                 val firstFile = files.first()
@@ -575,6 +678,171 @@ class IdeViewModel(
                 }
             }
         }
+    }
+
+    @Volatile
+    private var isHydratingPersistence = false
+    @Volatile
+    private var hasHydratedLocalPersistence = false
+    @Volatile
+    private var hasLocalStateMutated = false
+    @Volatile
+    private var hasChatMutated = false
+    private var workspacePersistDebounceJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val persistedWorkspace = WorkspaceLocalPersistence.loadWorkspaceState(appContext, currentUserId)
+            val persistedChat = WorkspaceLocalPersistence.loadChatHistory(appContext, currentUserId)
+
+            if (persistedChat.isNotEmpty() && _aiChatMessages.value.isEmpty()) {
+                _aiChatMessages.value = persistedChat
+            }
+            if (persistedWorkspace.hasSavedWorkspace) {
+                isHydratingPersistence = true
+                try {
+                    if (!isSignedIn) {
+                        if (persistedWorkspace.projects.isNotEmpty()) {
+                            _localProjects.value = persistedWorkspace.projects
+                        }
+                        if (persistedWorkspace.files.isNotEmpty()) {
+                            _localScratchFiles.value = persistedWorkspace.files
+                        }
+                        _localThemeId.value = persistedWorkspace.localThemeId
+                        _localFontSizeSp.value = persistedWorkspace.localFontSizeSp
+                        _localWordWrap.value = persistedWorkspace.localWordWrap
+                        _localShowMinimap.value = persistedWorkspace.localShowMinimap
+                    }
+                    if (persistedWorkspace.customFolders.isNotEmpty()) {
+                        _customFolders.value = persistedWorkspace.customFolders
+                    }
+                    if (persistedWorkspace.expandedFolders.isNotEmpty()) {
+                        _expandedFolders.value = persistedWorkspace.expandedFolders
+                    }
+                    if (!persistedWorkspace.lastSecurityAuditReport.isNullOrBlank()) {
+                        _lastSecurityAuditReport.value = persistedWorkspace.lastSecurityAuditReport
+                    }
+                    if (!persistedWorkspace.selectedProjectId.isNullOrBlank()) {
+                        _selectedProjectId.value = persistedWorkspace.selectedProjectId
+                    }
+                    if (persistedWorkspace.openFileIds.isNotEmpty()) {
+                        _openFileIds.value = persistedWorkspace.openFileIds
+                    }
+                    if (!persistedWorkspace.activeFileId.isNullOrBlank()) {
+                        _activeFileId.value = persistedWorkspace.activeFileId
+                        if (!isSignedIn) {
+                            val restoredFile = _localScratchFiles.value.find { it.id == persistedWorkspace.activeFileId }
+                            if (restoredFile != null) {
+                                _editorBuffer.value = restoredFile.content
+                                _cursorLine.value = restoredFile.cursorLine.toInt().coerceAtLeast(1)
+                                _cursorColumn.value = restoredFile.cursorColumn.toInt().coerceAtLeast(1)
+                                _isDirtyBuffer.value = false
+                                _isWelcomeTabActive.value = false
+                            }
+                        }
+                    }
+                } finally {
+                    isHydratingPersistence = false
+                }
+            }
+            hasHydratedLocalPersistence = true
+        }
+    }
+
+    private fun buildCurrentPersistedWorkspaceState(): PersistedWorkspaceState {
+        // Ensure any unsaved editor buffer is reflected in the active local file before writing
+        val activeId = _activeFileId.value
+        val currentBuffer = _editorBuffer.value
+        val latestLocalFiles = if (!isSignedIn && activeId != null) {
+            _localScratchFiles.value.map { f ->
+                if (f.id == activeId && (f.content != currentBuffer || f.cursorLine != _cursorLine.value.toLong())) {
+                    f.copy(
+                        content = currentBuffer,
+                        cursorLine = _cursorLine.value.toLong().coerceAtLeast(1L),
+                        cursorColumn = _cursorColumn.value.toLong().coerceAtLeast(1L)
+                    )
+                } else {
+                    f
+                }
+            }
+        } else {
+            _localScratchFiles.value
+        }
+
+        return PersistedWorkspaceState(
+            projects = if (isSignedIn) emptyList() else _localProjects.value,
+            files = if (isSignedIn) emptyList() else latestLocalFiles,
+            selectedProjectId = _selectedProjectId.value,
+            activeFileId = _activeFileId.value,
+            openFileIds = _openFileIds.value,
+            customFolders = _customFolders.value,
+            expandedFolders = _expandedFolders.value,
+            localThemeId = _localThemeId.value,
+            localFontSizeSp = _localFontSizeSp.value,
+            localWordWrap = _localWordWrap.value,
+            localShowMinimap = _localShowMinimap.value,
+            lastSecurityAuditReport = _lastSecurityAuditReport.value,
+            hasSavedWorkspace = true
+        )
+    }
+
+    private fun scheduleWorkspacePersist(immediate: Boolean = false) {
+        hasLocalStateMutated = true
+        if (!hasHydratedLocalPersistence && !immediate) return
+        workspacePersistDebounceJob?.cancel()
+        if (immediate) {
+            WorkspaceLocalPersistence.saveWorkspaceStateAsync(
+                context = appContext,
+                userId = currentUserId,
+                state = buildCurrentPersistedWorkspaceState()
+            )
+        } else {
+            workspacePersistDebounceJob = viewModelScope.launch {
+                delay(250L)
+                WorkspaceLocalPersistence.saveWorkspaceStateAsync(
+                    context = appContext,
+                    userId = currentUserId,
+                    state = buildCurrentPersistedWorkspaceState()
+                )
+            }
+        }
+    }
+
+    private fun persistChatHistoryNow() {
+        hasChatMutated = true
+        WorkspaceLocalPersistence.saveChatHistoryAsync(
+            context = appContext,
+            userId = currentUserId,
+            turns = _aiChatMessages.value
+        )
+    }
+
+    /**
+     * Flushes all workspace projects, open files, uncommitted editor edits, and AI chat history
+     * immediately onto detached IO threads. Called on Activity ON_PAUSE / ON_STOP and ViewModel.onCleared().
+     */
+    fun persistAllStateImmediately() {
+        saveCurrentBufferImmediately()
+        workspacePersistDebounceJob?.cancel()
+        if (hasHydratedLocalPersistence || hasLocalStateMutated) {
+            WorkspaceLocalPersistence.saveWorkspaceStateAsync(
+                context = appContext,
+                userId = currentUserId,
+                state = buildCurrentPersistedWorkspaceState()
+            )
+        }
+        if (hasHydratedLocalPersistence || hasChatMutated) {
+            WorkspaceLocalPersistence.saveChatHistoryAsync(
+                context = appContext,
+                userId = currentUserId,
+                turns = _aiChatMessages.value
+            )
+        }
+    }
+
+    override fun onCleared() {
+        persistAllStateImmediately()
+        super.onCleared()
     }
 
     // 4. Version Control Commits for Selected Project
@@ -759,17 +1027,201 @@ class IdeViewModel(
         _isCommandPaletteOpen.value = false
     }
 
+    fun resolveWorkspaceHtmlEntryFile(
+        allFiles: List<CodeFile>,
+        activeFile: CodeFile?
+    ): CodeFile? {
+        if (activeFile != null && (
+                activeFile.language.equals("html", ignoreCase = true) ||
+                    activeFile.name.endsWith(".html", ignoreCase = true) ||
+                    activeFile.name.endsWith(".htm", ignoreCase = true)
+            )
+        ) {
+            return activeFile
+        }
+        return allFiles.firstOrNull { it.name.equals("index.html", ignoreCase = true) }
+            ?: allFiles.firstOrNull {
+                it.language.equals("html", ignoreCase = true) ||
+                    it.name.endsWith(".html", ignoreCase = true) ||
+                    it.name.endsWith(".htm", ignoreCase = true)
+            }
+    }
+
+    fun setLivePreviewActive(active: Boolean) {
+        _isLivePreviewActive.value = active
+        if (active) {
+            _isWelcomeTabActive.value = false
+            _isDiffModeActive.value = false
+        }
+    }
+
+    fun toggleLivePreview(
+        project: Project?,
+        allFiles: List<CodeFile>,
+        activeFile: CodeFile?,
+        createStarterIfMissing: Boolean = false
+    ) {
+        if (_isLivePreviewActive.value) {
+            _isLivePreviewActive.value = false
+            return
+        }
+        val activeHasHtmlMarkup = activeFile != null && (
+            _editorBuffer.value.contains("<!DOCTYPE html", ignoreCase = true) ||
+                _editorBuffer.value.contains("<html", ignoreCase = true)
+            )
+        val targetHtml = if (activeHasHtmlMarkup) activeFile else resolveWorkspaceHtmlEntryFile(allFiles, activeFile)
+        if (targetHtml != null) {
+            if (activeFile?.id != targetHtml.id) {
+                openFile(targetHtml)
+            }
+            _isWelcomeTabActive.value = false
+            _isDiffModeActive.value = false
+            _isLivePreviewActive.value = true
+            appendOutputLog("Live Preview", "Opened Live Web Preview for ${targetHtml.path}")
+            return
+        }
+        if (createStarterIfMissing) {
+            val starterHtml = """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                  <title>CodePulse Live Preview</title>
+                  <style>
+                    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+                    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; max-width: 520px; }
+                    button { background: #38bdf8; color: #0f172a; border: 0; padding: 10px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }
+                  </style>
+                </head>
+                <body>
+                  <div class="card">
+                    <h1>🌐 Live Web Preview</h1>
+                    <p>Edit HTML, CSS, or JS in your workspace and tap Reload to inspect output + Console logs.</p>
+                    <button onclick="console.log('Preview button clicked!'); this.textContent='✓ Running Live JS';">Test Live JS</button>
+                  </div>
+                </body>
+                </html>
+            """.trimIndent()
+            viewModelScope.launch {
+                val activeProject = project
+                    ?: (projectsState.value as? DataUiState.Success<List<Project>>)?.data?.firstOrNull()
+                    ?: Project(id = _selectedProjectId.value ?: "local_workspace", name = "CodePulse Workspace")
+                createCustomFolder("src/web")
+                if (!isSignedIn) {
+                    val starter = CodeFile(
+                        id = "local_${UUID.randomUUID().toString().take(8)}",
+                        projectId = activeProject.id,
+                        path = "src/web/index.html",
+                        name = "index.html",
+                        language = "html",
+                        content = starterHtml
+                    )
+                    _localScratchFiles.value = _localScratchFiles.value + starter
+                    openFile(starter)
+                    _isDiffModeActive.value = false
+                    _isLivePreviewActive.value = true
+                    scheduleWorkspacePersist(immediate = true)
+                } else {
+                    repository.createCodeFile(
+                        project = activeProject,
+                        path = "src/web/index.html",
+                        name = "index.html",
+                        content = starterHtml,
+                        language = "html"
+                    ).onSuccess { newId ->
+                        val created = CodeFile(
+                            id = newId,
+                            projectId = activeProject.id,
+                            path = "src/web/index.html",
+                            name = "index.html",
+                            language = "html",
+                            content = starterHtml
+                        )
+                        openFile(created)
+                        _isDiffModeActive.value = false
+                        _isLivePreviewActive.value = true
+                    }
+                }
+            }
+            return
+        }
+        _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+            "أنشئ أو افتح ملف HTML لتشغيل المعاينة الحية (Live Web Preview)"
+        } else {
+            "Open or create an .html file to launch Live Web Preview"
+        }
+    }
+
+    fun openWebsitePentestPanel() {
+        if (!_isLivePentestingEnabled.value) {
+            setLivePentestingEnabled(true)
+        }
+        _activeTab.value = IdeActivityTab.THEMES_SETTINGS
+        _isSidebarVisible.value = true
+    }
+
+    fun formatActiveDocument(activeFile: CodeFile?) {
+        if (activeFile == null || _isWelcomeTabActive.value) {
+            _statusBannerMessage.value = "Open a source file to format with Prettier."
+            return
+        }
+        val original = _editorBuffer.value
+        val lang = activeFile.language.lowercase()
+        val formatted = if (lang == "json" || activeFile.name.endsWith(".json", ignoreCase = true)) {
+            runCatching { org.json.JSONObject(original).toString(2) }
+                .recoverCatching { org.json.JSONArray(original).toString(2) }
+                .getOrElse { original }
+        } else {
+            original.replace("\r\n", "\n")
+                .lines()
+                .joinToString("\n") { it.trimEnd().replace("\t", "    ") }
+                .let { text ->
+                    var prevBlank = false
+                    text.lines().filter { line ->
+                        val blank = line.isBlank()
+                        val keep = !(blank && prevBlank)
+                        prevBlank = blank
+                        keep
+                    }.joinToString("\n").trimEnd() + "\n"
+                }
+        }
+        if (formatted != original) {
+            onEditorTextChanged(formatted, _cursorLine.value, 1, activeFile)
+            _statusBannerMessage.value = "✓ Formatted ${activeFile.name} (Prettier)"
+            appendOutputLog("Prettier", "Formatted ${activeFile.path}")
+        } else {
+            _statusBannerMessage.value = "✓ ${activeFile.name} is already cleanly formatted"
+        }
+    }
+
     fun executePaletteCommand(
         commandId: String,
         onNewFileRequest: () -> Unit,
         onNewProjectRequest: () -> Unit,
         onQuickSnippetRequest: () -> Unit,
-        activeFile: CodeFile?
+        activeFile: CodeFile?,
+        project: Project? = null,
+        allFiles: List<CodeFile> = emptyList()
     ) {
         when (commandId) {
             "toggle_sidebar" -> toggleSidebar()
             "toggle_terminal" -> toggleBottomPanel(BottomPanelTab.TERMINAL)
             "toggle_problems" -> toggleBottomPanel(BottomPanelTab.PROBLEMS)
+            "toggle_live_preview" -> toggleLivePreview(
+                project = project,
+                allFiles = allFiles,
+                activeFile = activeFile,
+                createStarterIfMissing = true
+            )
+            "run_cloud_sandbox" -> runInCloudSandbox(project, allFiles, activeFile)
+            "open_website_pentest" -> openWebsitePentestPanel()
+            "open_snippets" -> {
+                _activeTab.value = IdeActivityTab.SNIPPETS
+                _isSidebarVisible.value = true
+            }
+            "format_document" -> formatActiveDocument(activeFile)
+            "run_vuln_scan" -> runVulnerabilityScanner(openProblemsPanel = true)
             "split_editor" -> toggleSplitEditor()
             "toggle_diff" -> toggleDiffMode()
             "zen_mode" -> toggleZenMode()
@@ -901,10 +1353,15 @@ class IdeViewModel(
                 val currentSelected = _selectedAiProvider.value
                 _selectedAiProvider.value = when {
                     newlyVerifiedVendor != null -> {
-                        updatedModels.firstOrNull { it.vendor == newlyVerifiedVendor } ?: updatedModels.firstOrNull()
+                        updatedModels.firstOrNull {
+                            it.vendor == newlyVerifiedVendor && it.modelId.contains("flash", ignoreCase = true)
+                        }
+                            ?: updatedModels.firstOrNull { it.vendor == newlyVerifiedVendor }
+                            ?: updatedModels.firstOrNull()
                     }
                     currentSelected != null && updatedModels.any { it.id == currentSelected.id } -> currentSelected
-                    else -> updatedModels.firstOrNull()
+                    else -> updatedModels.firstOrNull { it.modelId.contains("flash", ignoreCase = true) }
+                        ?: updatedModels.firstOrNull()
                 }
 
                 if (result.allRequestedSucceeded) {
@@ -1037,8 +1494,9 @@ class IdeViewModel(
     }
 
     fun setLivePentestingEnabled(enabled: Boolean) {
+        if (_isLivePentestingEnabled.value == enabled) return
         _isLivePentestingEnabled.value = enabled
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             com.example.data.local.ApiKeysDataStore.saveLivePentestingMode(appContext, enabled)
         }
         val msg = if (_appLanguage.value == "ar") {
@@ -1059,9 +1517,10 @@ class IdeViewModel(
     }
 
     fun setForceSelectedGoogleModel(enabled: Boolean) {
+        if (_isForceSelectedGoogleModel.value == enabled) return
         _isForceSelectedGoogleModel.value = enabled
         MultiModelAiClient.setForceSelectedGoogleModel(enabled)
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             com.example.data.local.ApiKeysDataStore.saveForceSelectedGoogleModel(appContext, enabled)
         }
         val msg = if (_appLanguage.value == "ar") {
@@ -1081,7 +1540,100 @@ class IdeViewModel(
         appendOutputLog("AI Routing", msg)
     }
 
-    fun launchWebsitePentestAudit(targetUrl: String, activeFile: CodeFile?) {
+    fun scanWebsiteSecurityToProblems(
+        targetUrl: String,
+        scanProfile: String = "deep",
+        openProblemsPanel: Boolean = true
+    ) {
+        val raw = targetUrl.trim()
+        if (raw.isBlank()) {
+            _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+                "أدخل رابط موقع إلكتروني صالحاً (مثال: https://example.com) — الفحص مخصص للمواقع فقط."
+            } else {
+                "Enter a website URL or domain (e.g. https://example.com) — pentesting applies to websites only."
+            }
+            return
+        }
+        val normalizedUrl = if (raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("https://", ignoreCase = true)
+        ) {
+            raw
+        } else {
+            "https://$raw"
+        }
+        val includeJs = scanProfile.equals("deep", ignoreCase = true) || scanProfile.equals("js", ignoreCase = true)
+        val includeMeta = scanProfile.equals("deep", ignoreCase = true) || scanProfile.equals("meta", ignoreCase = true)
+        val includeDns = scanProfile.equals("deep", ignoreCase = true) || scanProfile.equals("dns", ignoreCase = true)
+
+        _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+            "🌐 جارٍ الفحص الأمني للموقع $normalizedUrl…"
+        } else {
+            "🌐 Running passive website security audit on $normalizedUrl…"
+        }
+
+        viewModelScope.launch {
+            val (scanResult, websiteProblems) = withTimeoutOrNull(22_000L) {
+                if (scanProfile.equals("dns", ignoreCase = true)) {
+                    val dnsRes = SecurityAuditEngine.inspectDnsSecurityPosture(normalizedUrl)
+                    dnsRes to SecurityAuditEngine.securityScanResultToProblems(dnsRes)
+                } else {
+                    SecurityAuditEngine.scanWebsiteToProblems(
+                        rawTargetUrl = normalizedUrl,
+                        includeJsScan = includeJs,
+                        includeMetadataScan = includeMeta,
+                        includeDnsScan = includeDns
+                    )
+                }
+            } ?: run {
+                val timeoutRes = SecurityScanResult(
+                    target = normalizedUrl,
+                    summary = "Website pentest timed out after 22s for $normalizedUrl",
+                    findings = emptyList()
+                )
+                timeoutRes to emptyList()
+            }
+
+            _manualDirectoryScanProblems.value = websiteProblems
+            _lastSecurityAuditReport.value = SecurityAuditEngine.buildMarkdownSecurityReport(listOf(scanResult))
+            scheduleWorkspacePersist(immediate = true)
+
+            val cweCounts = websiteProblems
+                .map { it.cweId.ifBlank { it.code } }
+                .filter { it.isNotBlank() }
+                .groupingBy { it }
+                .eachCount()
+                .entries
+                .sortedByDescending { it.value }
+                .take(4)
+                .joinToString(", ") { "${it.key} (${it.value})" }
+
+            val summaryText = if (websiteProblems.isEmpty()) {
+                "Website Pentest ($normalizedUrl): 0 weaknesses found | Score ${scanResult.riskScore}/100 (Grade ${scanResult.grade})"
+            } else {
+                "Website Pentest ($normalizedUrl): ${websiteProblems.size} issue(s) [Grade ${scanResult.grade}, ${scanResult.riskScore}/100] — $cweCounts"
+            }
+            _lastVulnScanSummary.value = summaryText
+            _statusBannerMessage.value = summaryText
+            appendOutputLog("Website Pentest", scanResult.summary)
+            if (openProblemsPanel) {
+                _activeBottomTab.value = BottomPanelTab.PROBLEMS
+                _isBottomPanelVisible.value = true
+                _isBottomPanelMaximized.value = true
+            }
+        }
+    }
+
+    fun showWebsiteProblemBanner(problem: IdeProblem) {
+        val label = problem.cweId.ifBlank { problem.code }
+        _statusBannerMessage.value = "🌐 [$label] ${problem.filePath} — ${problem.fixSuggestion.ifBlank { problem.message }}"
+        appendOutputLog("Website Pentest", "Inspected website finding [$label] @ ${problem.filePath}")
+    }
+
+    fun launchWebsitePentestAudit(
+        targetUrl: String,
+        activeFile: CodeFile?,
+        scanProfile: String = "deep"
+    ) {
         val raw = targetUrl.trim()
         if (raw.isBlank()) {
             _statusBannerMessage.value = if (_appLanguage.value == "ar") {
@@ -1102,14 +1654,271 @@ class IdeViewModel(
             setLivePentestingEnabled(true)
         }
         selectActivityTab(IdeActivityTab.AI_COPILOT)
+
+        val scanTarget = when (scanProfile.lowercase()) {
+            "js" -> "js:$normalizedUrl"
+            "dns" -> "dns:$normalizedUrl"
+            "meta" -> "meta:$normalizedUrl"
+            else -> "deep:$normalizedUrl"
+        }
+
         val prompt = if (_appLanguage.value == "ar") {
-            "نفذ فحصاً أمنياً حياً للموقع $normalizedUrl عبر <agent_security_scan>[\"$normalizedUrl\"]</agent_security_scan>، واعرض حالة شهادة TLS ورؤوس الأمان (HSTS, CSP, X-Frame-Options) وملفات تعريف الارتباط وCORS والمحتوى المختلط وsecurity.txt مع توصيات الإصلاح الدفاعية."
+            "نفّذ صيد ثغرات وفحصاً أمنياً حياً شاملاً (غير تدميري) للموقع $normalizedUrl باستخدام <agent_security_scan>[\"$scanTarget\"]</agent_security_scan>. افحص شهادة TLS والتشفير، سياسة CSP التفصيلية، رؤوس الأمان وOPTIONS وملفات الارتباط وCORS، نماذج HTML وCSRF، حزم JavaScript (DOM XSS / مفاتيح مسربة / Source Maps / مسارات API)، ملفات robots.txt وsecurity.txt وOIDC، وسجلات DNS (SPF/DMARC/CAA)، ثم قدّم تقريراً أمنياً كاملاً بجميع الأخطاء والثغرات المكتشفة مع CWE/OWASP والدليل وتوصيات الإصلاح الدفاعية."
         } else {
-            "Run a live non-intrusive website security audit (<agent_security_scan>[\"$normalizedUrl\"]</agent_security_scan>) on $normalizedUrl. Inspect TLS certificate validity, OWASP HTTP security headers (HSTS, CSP, X-Frame-Options, Referrer-Policy, Permissions-Policy), Set-Cookie flags, CORS policy, passive HTML mixed content / SRI / leaked secrets, and security.txt, then provide prioritized defensive remediation guidance."
+            "Run a FULL non-intrusive website bug hunt & security audit (<agent_security_scan>[\"$scanTarget\"]</agent_security_scan>) on $normalizedUrl. Inspect TLS cipher/certificate chain, deep CSP directives, OWASP HTTP security headers, OPTIONS methods, Set-Cookie flags, CORS policy, HTML POST forms/CSRF & DOM sinks, same-origin JS bundles (DOM XSS sinks, exposed secrets, source maps, API routes), public RFC metadata (security.txt, robots.txt, OIDC), and DNS posture (SPF, DMARC, CAA). Deliver a complete structured Bug Hunt Report with Health Score/Grade, Attack Surface Telemetry, Severity Matrix, CWE/OWASP IDs, exact evidence, and defensive remediation patches."
         }
         executeWorkspaceAgentTurn(
             instruction = prompt,
             activeFile = activeFile,
+            isInlineEditorMode = false
+        )
+    }
+
+    fun saveLastSecurityReportToWorkspace() {
+        val report = _lastSecurityAuditReport.value?.takeIf { it.isNotBlank() } ?: run {
+            _statusBannerMessage.value = "Run a workspace or website bug hunt first to generate a report."
+            return
+        }
+        viewModelScope.launch {
+            val reportPath = "docs/SECURITY_AUDIT_REPORT.md"
+            val currentFiles = (filesState.value as? DataUiState.Success<List<CodeFile>>)?.data.orEmpty()
+            val existing = WorkspaceAgentProtocol.findWorkspaceFileByPathOrName(currentFiles, reportPath)
+            createCustomFolder("docs")
+            if (existing != null) {
+                if (!isSignedIn) {
+                    _localScratchFiles.value = _localScratchFiles.value.map {
+                        if (it.id == existing.id) it.copy(content = report, language = "markdown") else it
+                    }
+                    openFile(existing.copy(content = report, language = "markdown"))
+                } else {
+                    repository.updateCodeFile(existing, report, 1, 1)
+                    openFile(existing.copy(content = report, language = "markdown"))
+                }
+            } else {
+                val projects = (projectsState.value as? DataUiState.Success<List<Project>>)?.data.orEmpty()
+                val selectedProject = projects.find { it.id == _selectedProjectId.value } ?: projects.firstOrNull()
+                val projectId = selectedProject?.id ?: _selectedProjectId.value ?: "local_workspace"
+                if (!isSignedIn || selectedProject == null) {
+                    val localFile = CodeFile(
+                        id = "local_${UUID.randomUUID().toString().take(8)}",
+                        projectId = projectId,
+                        path = reportPath,
+                        name = "SECURITY_AUDIT_REPORT.md",
+                        language = "markdown",
+                        content = report
+                    )
+                    _localScratchFiles.value = _localScratchFiles.value + localFile
+                    openFile(localFile)
+                } else {
+                    repository.createCodeFile(
+                        project = selectedProject,
+                        path = reportPath,
+                        name = "SECURITY_AUDIT_REPORT.md",
+                        content = report,
+                        language = "markdown"
+                    ).onSuccess { newId ->
+                        val created = CodeFile(
+                            id = newId,
+                            projectId = projectId,
+                            path = reportPath,
+                            name = "SECURITY_AUDIT_REPORT.md",
+                            language = "markdown",
+                            content = report
+                        )
+                        openFile(created)
+                    }
+                }
+            }
+            scheduleWorkspacePersist(immediate = true)
+            _statusBannerMessage.value = "✓ Saved full bug-hunt report to $reportPath"
+            appendOutputLog("Security Auditor", "Exported full Markdown bug-hunt report to $reportPath")
+        }
+    }
+
+    fun runVulnerabilityScanner(
+        targetDirectoryPath: String? = null,
+        openProblemsPanel: Boolean = true
+    ) {
+        viewModelScope.launch {
+            val allFiles = (filesState.value as? DataUiState.Success<List<CodeFile>>)?.data.orEmpty()
+            val activeId = _activeFileId.value
+            val activeBuffer = _editorBuffer.value
+            val projectId = _selectedProjectId.value ?: "local_workspace"
+            val trimmedPath = targetDirectoryPath?.trim().orEmpty()
+
+            val report = withContext(Dispatchers.IO) {
+                val targetDir = if (trimmedPath.isNotEmpty()) {
+                    File(trimmedPath)
+                } else {
+                    WorkspaceLocalPersistence.materializeWorkspaceSourceDirectory(
+                        context = appContext,
+                        userId = currentUserId,
+                        projectId = projectId,
+                        files = allFiles,
+                        activeFileId = activeId,
+                        activeBuffer = activeBuffer
+                    )
+                }
+                if (trimmedPath.isNotEmpty() && (!targetDir.exists() || !targetDir.isDirectory)) {
+                    null
+                } else {
+                    SecurityAuditEngine.scanSourceDirectoryRecursively(
+                        rootDir = targetDir,
+                        workspaceFiles = allFiles,
+                        activeFileId = activeId,
+                        activeBuffer = activeBuffer
+                    )
+                }
+            }
+
+            if (report == null) {
+                _statusBannerMessage.value = "Directory not found: $trimmedPath"
+                appendOutputLog("Vulnerability Scanner", "Scan aborted: directory not found ($trimmedPath)")
+                return@launch
+            }
+
+            // Keep external-disk scan findings visible alongside live workspace findings
+            _manualDirectoryScanProblems.value = if (trimmedPath.isNotEmpty()) {
+                report.problems
+            } else {
+                emptyList()
+            }
+            _lastSecurityAuditReport.value = SecurityAuditEngine.buildMarkdownSecurityReport(listOf(report.scanResult))
+
+            val cweSummary = report.problems
+                .map { it.cweId.ifBlank { it.code } }
+                .filter { it.isNotBlank() }
+                .groupingBy { it }
+                .eachCount()
+                .entries
+                .sortedByDescending { it.value }
+                .take(5)
+                .joinToString(", ") { "${it.key} (${it.value})" }
+
+            val summaryText = if (report.problems.isEmpty()) {
+                "Crawled ${report.directoriesCrawled.size} dir(s), ${report.filesScanned} file(s) (${report.linesScanned} lines) — 0 CWEs"
+            } else {
+                "Crawled ${report.directoriesCrawled.size} dir(s), ${report.filesScanned} file(s) — ${report.problems.size} CWE(s): $cweSummary"
+            }
+            _lastVulnScanSummary.value = summaryText
+            _statusBannerMessage.value = if (report.problems.isEmpty()) {
+                "✓ Vulnerability Scanner: No CWE patterns found across ${report.filesScanned} files"
+            } else {
+                "⚠ Vulnerability Scanner found ${report.problems.size} CWE / SQL issues in ${report.directoriesCrawled.size} directories"
+            }
+            appendOutputLog("Vulnerability Scanner", "$summaryText [root=${report.rootDirectory}]")
+            if (openProblemsPanel) {
+                _activeBottomTab.value = BottomPanelTab.PROBLEMS
+                _isBottomPanelVisible.value = true
+                _isBottomPanelMaximized.value = true
+            }
+        }
+    }
+
+    fun canApplySingleLineQuickFix(problem: IdeProblem): Boolean {
+        if (problem.fileId.startsWith("web_")) return false
+        val fix = problem.quickFixCode.trim()
+        if (fix.isEmpty() || fix.startsWith("//") || fix.contains('\n')) return false
+        return problem.cweId in setOf("CWE-319", "CWE-327", "CWE-79", "CWE-295", "CWE-200", "CWE-732")
+    }
+
+    fun applyProblemQuickFix(problem: IdeProblem) {
+        if (!canApplySingleLineQuickFix(problem)) {
+            _statusBannerMessage.value = "Manual or AI fix recommended for ${problem.cweId.ifBlank { problem.code }} — use Copy Fix or AI Fix."
+            return
+        }
+        val allFiles = (filesState.value as? DataUiState.Success<List<CodeFile>>)?.data.orEmpty()
+        val targetFile = allFiles.find { it.id == problem.fileId }
+            ?: allFiles.find { it.path.equals(problem.filePath, ignoreCase = true) }
+        if (targetFile == null) {
+            _statusBannerMessage.value = "Cannot auto-patch external disk file ${problem.filePath}; open it in workspace first."
+            return
+        }
+        val sourceText = if (targetFile.id == _activeFileId.value) _editorBuffer.value else targetFile.content
+        val lines = sourceText.lines().toMutableList()
+        val idx = problem.line - 1
+        if (idx !in lines.indices) {
+            _statusBannerMessage.value = "Target line ${problem.line} no longer exists in ${targetFile.name}."
+            return
+        }
+        lines[idx] = problem.quickFixCode
+        val updatedContent = lines.joinToString("\n")
+        if (targetFile.id == _activeFileId.value) {
+            onEditorTextChanged(
+                newText = updatedContent,
+                cursorLine = problem.line,
+                cursorCol = 1,
+                activeFile = targetFile
+            )
+        } else if (!isSignedIn) {
+            _localScratchFiles.value = _localScratchFiles.value.map {
+                if (it.id == targetFile.id) it.copy(content = updatedContent) else it
+            }
+            scheduleWorkspacePersist(immediate = true)
+        } else {
+            viewModelScope.launch {
+                repository.updateCodeFile(
+                    file = targetFile,
+                    newContent = updatedContent,
+                    cursorLine = problem.line,
+                    cursorColumn = 1
+                )
+            }
+        }
+        appendOutputLog("Vulnerability Scanner", "Applied ${problem.cweId} quick fix to ${targetFile.path}:${problem.line}")
+        _statusBannerMessage.value = "✓ Applied ${problem.cweId} defensive fix to ${targetFile.name}:${problem.line}"
+    }
+
+    fun askAiToFixProblem(problem: IdeProblem, activeFile: CodeFile?) {
+        val isWebsiteFinding = problem.fileId.startsWith("web_")
+        val allFiles = (filesState.value as? DataUiState.Success<List<CodeFile>>)?.data.orEmpty()
+        val targetFile = if (isWebsiteFinding) {
+            null
+        } else {
+            allFiles.find { it.id == problem.fileId }
+                ?: allFiles.find { it.path.equals(problem.filePath, ignoreCase = true) }
+                ?: activeFile
+        }
+        if (targetFile != null) {
+            openFile(targetFile, problem.line)
+        }
+        if (_availableAiModels.value.isEmpty()) {
+            openAiKeysDialog()
+            _statusBannerMessage.value = "Connect an AI model (Google SSO, AI Studio, Claude, or DeepSeek) to explain & fix ${problem.cweId.ifBlank { problem.code }}."
+            return
+        }
+        _activeTab.value = IdeActivityTab.AI_COPILOT
+        _isSidebarVisible.value = true
+        val instruction = buildString {
+            if (isWebsiteFinding) {
+                appendLine("Provide production-ready defensive remediation for this website security finding (do NOT inspect or modify the local app):")
+                appendLine("- CWE / OWASP: ${problem.cweId.ifBlank { problem.code }} (${problem.owaspCategory.ifBlank { problem.source }})")
+                appendLine("- Target Website Endpoint: ${problem.filePath}")
+                appendLine("- Finding: ${problem.message}")
+                if (problem.fixSuggestion.isNotBlank()) {
+                    appendLine("- Recommended Direction: ${problem.fixSuggestion}")
+                }
+                if (problem.quickFixCode.isNotBlank()) {
+                    appendLine("- Baseline Config / Snippet: ${problem.quickFixCode}")
+                }
+                append("Provide exact reverse-proxy (Nginx/Cloudflare), HTTP header/CSP, DNS, or frontend JS hardening configuration to resolve this website weakness.")
+            } else {
+                appendLine("Fix the security/code weakness reported in the Problems panel:")
+                appendLine("- CWE / Code: ${problem.cweId.ifBlank { problem.code }} (${problem.owaspCategory.ifBlank { problem.source }})")
+                appendLine("- Location: ${problem.filePath} line ${problem.line}")
+                appendLine("- Issue: ${problem.message}")
+                if (problem.fixSuggestion.isNotBlank()) {
+                    appendLine("- Actionable Guidance: ${problem.fixSuggestion}")
+                }
+                if (problem.quickFixCode.isNotBlank()) {
+                    appendLine("- Pattern Example: ${problem.quickFixCode}")
+                }
+                append("Inspect `${problem.filePath}` and apply a clean, parameterized, production-safe defensive fix without breaking existing behavior.")
+            }
+        }
+        executeWorkspaceAgentTurn(
+            instruction = instruction,
+            activeFile = targetFile,
             isInlineEditorMode = false
         )
     }
@@ -1156,11 +1965,19 @@ class IdeViewModel(
         _activeFileId.value = null
         _inlineSuggestion.value = null
         _isWelcomeTabActive.value = false
+        scheduleWorkspacePersist(immediate = true)
         appendOutputLog("Workspace", "Switched active project to ID $projectId")
     }
 
     fun openFile(file: CodeFile, targetLine: Int? = null) {
         saveCurrentBufferImmediately()
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val lang = file.language.lowercase()
+        val isWebCompanion = ext in setOf("html", "htm", "css", "scss", "js", "mjs") ||
+            lang in setOf("html", "css", "javascript")
+        if (!isWebCompanion && _isLivePreviewActive.value) {
+            _isLivePreviewActive.value = false
+        }
         _isWelcomeTabActive.value = false
         _activeFileId.value = file.id
         if (!_openFileIds.value.contains(file.id)) {
@@ -1171,6 +1988,7 @@ class IdeViewModel(
         _cursorColumn.value = file.cursorColumn.toInt().coerceAtLeast(1)
         _isDirtyBuffer.value = false
         _inlineSuggestion.value = null
+        scheduleWorkspacePersist()
     }
 
     fun jumpToLine(line: Int) {
@@ -1195,6 +2013,7 @@ class IdeViewModel(
                 _isWelcomeTabActive.value = true
             }
         }
+        scheduleWorkspacePersist()
     }
 
     fun onEditorTextChanged(newText: String, cursorLine: Int, cursorCol: Int, activeFile: CodeFile?) {
@@ -1206,9 +2025,18 @@ class IdeViewModel(
         if (activeFile != null) {
             if (!isSignedIn) {
                 _localScratchFiles.value = _localScratchFiles.value.map {
-                    if (it.id == activeFile.id) it.copy(content = newText) else it
+                    if (it.id == activeFile.id) {
+                        it.copy(
+                            content = newText,
+                            cursorLine = cursorLine.coerceAtLeast(1).toLong(),
+                            cursorColumn = cursorCol.coerceAtLeast(1).toLong()
+                        )
+                    } else {
+                        it
+                    }
                 }
                 _isDirtyBuffer.value = false
+                scheduleWorkspacePersist()
                 return
             }
             saveDebounceJob?.cancel()
@@ -1258,14 +2086,27 @@ class IdeViewModel(
 
         if (!isSignedIn) {
             _localScratchFiles.value = _localScratchFiles.value.map {
-                if (it.id == activeFile.id) it.copy(content = contentToSave) else it
+                if (it.id == activeFile.id) {
+                    it.copy(
+                        content = contentToSave,
+                        cursorLine = line.toLong().coerceAtLeast(1L),
+                        cursorColumn = col.toLong().coerceAtLeast(1L)
+                    )
+                } else {
+                    it
+                }
             }
             _isDirtyBuffer.value = false
-            _statusBannerMessage.value = "Saved ${activeFile.name} to local buffer (Sign in on Welcome tab for Cloud Sync)"
+            scheduleWorkspacePersist(immediate = true)
+            _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+                "✓ تم حفظ ${activeFile.name} على الجهاز"
+            } else {
+                "✓ Saved ${activeFile.name} to device storage"
+            }
             return
         }
 
-        viewModelScope.launch {
+        WorkspaceLocalPersistence.launchDetachedIo {
             repository.updateCodeFile(activeFile, contentToSave, line, col).onSuccess {
                 _isDirtyBuffer.value = false
                 appendOutputLog("Cloud Sync", "Synchronized ${activeFile.path} to Firestore")
@@ -1310,6 +2151,9 @@ class IdeViewModel(
                         }
                     }
                 }
+            }
+            if (replacedFilesCount > 0) {
+                scheduleWorkspacePersist(immediate = true)
             }
             appendOutputLog("Search", "Replaced '$searchQuery' with '$replaceWith' across $replacedFilesCount files.")
             _statusBannerMessage.value = "Replaced occurrences across $replacedFilesCount workspace files"
@@ -1401,15 +2245,70 @@ class IdeViewModel(
             BottomPanelTab.OUTPUT -> _outputLogs.value = emptyList()
             BottomPanelTab.DEBUG_CONSOLE -> _debugLogs.value = emptyList()
             BottomPanelTab.PROBLEMS -> {
-                _statusBannerMessage.value = "Problems view reflects live static syntax diagnostics"
+                _manualDirectoryScanProblems.value = emptyList()
+                _lastVulnScanSummary.value = ""
+                _statusBannerMessage.value = "Cleared external scan results (live CWE & syntax diagnostics remain active)"
             }
         }
     }
 
-    fun runActiveCodeInTerminal(project: Project?, allFiles: List<CodeFile>, activeFile: CodeFile?) {
+    fun runInCloudSandbox(
+        project: Project?,
+        allFiles: List<CodeFile>,
+        activeFile: CodeFile?,
+        stdinInput: String = ""
+    ) {
+        val targetFile = activeFile ?: allFiles.firstOrNull()
+        val targetName = targetFile?.name ?: "Main.kt"
+        val language = targetFile?.language ?: "kotlin"
+        val code = if (targetFile != null && targetFile.id != _activeFileId.value) {
+            targetFile.content
+        } else {
+            _editorBuffer.value
+        }
+        if (targetFile != null && _isWelcomeTabActive.value) {
+            openFile(targetFile)
+        }
         _activeBottomTab.value = BottomPanelTab.TERMINAL
         _isBottomPanelVisible.value = true
-        runTerminalCommand("run", project, allFiles, activeFile)
+        val compilerHint = com.example.data.remote.CodeExecutionEngine.resolveWandboxCompiler(language, targetName)
+            ?: "Local JVM / Expression Runner"
+        val branch = project?.branch ?: "main"
+        val prompt = "vscode@android:($branch)\$"
+        _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+            id = UUID.randomUUID().toString(),
+            prompt = prompt,
+            command = "sandbox --target=$targetName",
+            output = "> Executing $targetName ($language) in Cloud Sandbox [$compilerHint]..." +
+                if (stdinInput.isNotBlank()) " (with stdin)" else "",
+            isError = false
+        )
+        viewModelScope.launch {
+            val res = com.example.data.remote.CodeExecutionEngine.executeCode(
+                code = code,
+                language = language,
+                fileName = targetName,
+                stdin = stdinInput
+            )
+            val formatted = buildString {
+                appendLine("[${res.compilerName}] (${res.durationMs}ms)")
+                if (res.stdout.isNotBlank()) appendLine(res.stdout)
+                if (res.stderr.isNotBlank()) appendLine(res.stderr)
+                append("Process finished with exit code ${res.exitCode}")
+            }
+            _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                id = UUID.randomUUID().toString(),
+                prompt = prompt,
+                command = "sandbox:$targetName",
+                output = formatted,
+                isError = res.exitCode != 0
+            )
+            appendOutputLog("Cloud Sandbox", "Executed $targetName via ${res.compilerName} (exit=${res.exitCode}, ${res.durationMs}ms)")
+        }
+    }
+
+    fun runActiveCodeInTerminal(project: Project?, allFiles: List<CodeFile>, activeFile: CodeFile?) {
+        runInCloudSandbox(project, allFiles, activeFile)
     }
 
     fun runTerminalCommand(
@@ -1449,6 +2348,9 @@ class IdeViewModel(
                       cat <file>                           Print contents of a workspace file
                       grep <pattern>                       Search for pattern across all project files
                       git status | git log | git branch    Inspect Git repository status
+                      vulnscan [dir]                       Recursively crawl directory for CWE & SQL vulnerabilities
+                      webscan <url> [deep|js|dns|meta]     Passive website pentest audit -> Problems panel
+                      pentest <url>                        Alias for webscan (websites only)
                       run                                  Compile & execute active editor buffer (${activeFile?.name ?: "Main.kt"})
                       ai <prompt>                          Send quick prompt to active AI Copilot
                       whoami                               Display authenticated Google SSO / UID status
@@ -1718,11 +2620,13 @@ class IdeViewModel(
                     }
                 }
             }
-            "run" -> {
+            "run", "sandbox" -> {
                 val targetName = activeFile?.name ?: "Main.kt"
                 val language = activeFile?.language ?: "kotlin"
                 val code = _editorBuffer.value
-                outputText = "> Compiling & executing $targetName ($language, ${code.lines().size} lines) in Live Sandbox..."
+                val compilerHint = com.example.data.remote.CodeExecutionEngine.resolveWandboxCompiler(language, targetName)
+                    ?: "Local JVM / Expression Runner"
+                outputText = "> Compiling & executing $targetName ($language, ${code.lines().size} lines) in Cloud Sandbox [$compilerHint]..."
                 viewModelScope.launch {
                     val res = com.example.data.remote.CodeExecutionEngine.executeCode(
                         code = code,
@@ -1742,7 +2646,144 @@ class IdeViewModel(
                         output = formatted,
                         isError = res.exitCode != 0
                     )
-                    appendOutputLog("Runner", "Executed $targetName via ${res.compilerName} (exit=${res.exitCode}, ${res.durationMs}ms)")
+                    appendOutputLog("Cloud Sandbox", "Executed $targetName via ${res.compilerName} (exit=${res.exitCode}, ${res.durationMs}ms)")
+                }
+            }
+            "vulnscan", "cwe-scan", "sqlscan" -> {
+                val targetPath = arg.trim()
+                _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                    id = UUID.randomUUID().toString(),
+                    prompt = prompt,
+                    command = cmd,
+                    output = "Crawling ${targetPath.ifBlank { "current workspace source directory" }} recursively for CWE & Advanced SQL patterns…",
+                    isError = false
+                )
+                viewModelScope.launch {
+                    val activeId = _activeFileId.value
+                    val activeBuffer = _editorBuffer.value
+                    val projectId = _selectedProjectId.value ?: "local_workspace"
+                    val report = withContext(Dispatchers.IO) {
+                        val dir = if (targetPath.isNotEmpty()) {
+                            File(targetPath)
+                        } else {
+                            WorkspaceLocalPersistence.materializeWorkspaceSourceDirectory(
+                                context = appContext,
+                                userId = currentUserId,
+                                projectId = projectId,
+                                files = allFiles,
+                                activeFileId = activeId,
+                                activeBuffer = activeBuffer
+                            )
+                        }
+                        if (targetPath.isNotEmpty() && (!dir.exists() || !dir.isDirectory)) {
+                            null
+                        } else {
+                            SecurityAuditEngine.scanSourceDirectoryRecursively(
+                                rootDir = dir,
+                                workspaceFiles = allFiles,
+                                activeFileId = activeId,
+                                activeBuffer = activeBuffer
+                            )
+                        }
+                    }
+                    if (report == null) {
+                        _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                            id = UUID.randomUUID().toString(),
+                            prompt = prompt,
+                            command = "",
+                            output = "vulnscan: '$targetPath': No such readable directory",
+                            isError = true
+                        )
+                        return@launch
+                    }
+                    _manualDirectoryScanProblems.value = if (targetPath.isNotEmpty()) report.problems else emptyList()
+                    _lastSecurityAuditReport.value = SecurityAuditEngine.buildMarkdownSecurityReport(listOf(report.scanResult))
+                    val summaryLine = "Crawled ${report.directoriesCrawled.size} dir(s), ${report.filesScanned} file(s), ${report.linesScanned} lines — ${report.problems.size} CWE issue(s)"
+                    _lastVulnScanSummary.value = summaryLine
+                    val details = buildString {
+                        appendLine("✓ Recursive CWE & Advanced SQL Vulnerability Scan Complete")
+                        appendLine("  Root        : ${report.rootDirectory}")
+                        appendLine("  Directories : ${report.directoriesCrawled.take(10).joinToString(", ")}${if (report.directoriesCrawled.size > 10) " (+${report.directoriesCrawled.size - 10} more)" else ""}")
+                        appendLine("  Coverage    : ${report.filesScanned} file(s), ${report.linesScanned} line(s)")
+                        appendLine("  Findings    : ${report.problems.size} issue(s) pushed to Problems panel with actionable fixes")
+                        report.problems.take(8).forEach { p ->
+                            appendLine("    • [${p.cweId}] ${p.filePath}:${p.line} — ${p.fixSuggestion}")
+                        }
+                    }.trimEnd()
+                    _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                        id = UUID.randomUUID().toString(),
+                        prompt = prompt,
+                        command = "",
+                        output = details,
+                        isError = false
+                    )
+                    _activeBottomTab.value = BottomPanelTab.PROBLEMS
+                    _isBottomPanelVisible.value = true
+                }
+                return
+            }
+            "webscan", "pentest", "web-audit" -> {
+                val urlArg = parts.getOrNull(1)?.trim().orEmpty()
+                val profileArg = parts.getOrNull(2)?.trim()?.lowercase() ?: "deep"
+                if (urlArg.isBlank() || urlArg.equals("workspace", true) || urlArg.equals("app", true)) {
+                    isErr = true
+                    outputText = "usage: webscan <https://example.com> [deep|js|dns|meta]\nNote: Pentesting applies strictly to external websites/domains, not the app or local workspace."
+                } else {
+                    val normalizedUrl = if (urlArg.startsWith("http://", true) || urlArg.startsWith("https://", true)) {
+                        urlArg
+                    } else {
+                        "https://$urlArg"
+                    }
+                    _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                        id = UUID.randomUUID().toString(),
+                        prompt = prompt,
+                        command = cmd,
+                        output = "Running non-intrusive website pentest ($profileArg) on $normalizedUrl…",
+                        isError = false
+                    )
+                    viewModelScope.launch {
+                        val includeJs = profileArg == "deep" || profileArg == "js"
+                        val includeMeta = profileArg == "deep" || profileArg == "meta"
+                        val includeDns = profileArg == "deep" || profileArg == "dns"
+                        val (scanResult, websiteProblems) = withTimeoutOrNull(22_000L) {
+                            if (profileArg == "dns") {
+                                val dnsRes = SecurityAuditEngine.inspectDnsSecurityPosture(normalizedUrl)
+                                dnsRes to SecurityAuditEngine.securityScanResultToProblems(dnsRes)
+                            } else {
+                                SecurityAuditEngine.scanWebsiteToProblems(
+                                    rawTargetUrl = normalizedUrl,
+                                    includeJsScan = includeJs,
+                                    includeMetadataScan = includeMeta,
+                                    includeDnsScan = includeDns
+                                )
+                            }
+                        } ?: (SecurityScanResult(normalizedUrl, "Timed out after 22s", emptyList()) to emptyList())
+
+                        _manualDirectoryScanProblems.value = websiteProblems
+                        _lastSecurityAuditReport.value = SecurityAuditEngine.buildMarkdownSecurityReport(listOf(scanResult))
+                        _lastVulnScanSummary.value = "Website Pentest ($normalizedUrl): ${websiteProblems.size} issue(s) | Score ${scanResult.riskScore}/100 (Grade ${scanResult.grade})"
+
+                        val out = buildString {
+                            appendLine("✓ Website Pentest Complete: ${scanResult.target}")
+                            appendLine("  Score    : ${scanResult.riskScore}/100 (Grade ${scanResult.grade})")
+                            scanResult.telemetry.take(8).forEach { appendLine("  Telemetry: $it") }
+                            appendLine("  Findings : ${websiteProblems.size} issue(s) pushed to Problems panel (Web / CWE Security)")
+                            websiteProblems.take(10).forEach { p ->
+                                appendLine("    • [${p.cweId.ifBlank { p.code }}] ${p.message.take(110)}")
+                            }
+                        }.trimEnd()
+
+                        _terminalHistory.value = _terminalHistory.value + TerminalEntry(
+                            id = UUID.randomUUID().toString(),
+                            prompt = prompt,
+                            command = "",
+                            output = out,
+                            isError = false
+                        )
+                        _activeBottomTab.value = BottomPanelTab.PROBLEMS
+                        _isBottomPanelVisible.value = true
+                    }
+                    return
                 }
             }
             "whoami" -> {
@@ -1808,18 +2849,102 @@ class IdeViewModel(
 
     // Project & File Actions
     fun createNewProject(name: String, description: String, language: String, branch: String) {
+        val cleanName = name.trim().take(80).ifEmpty { "Untitled Workspace" }
+        val cleanDesc = description.trim().take(500)
+        val cleanLang = language.trim().take(40).ifEmpty { "Kotlin" }
+        val cleanBranch = branch.trim().take(60).ifEmpty { "main" }
+
         if (!isSignedIn) {
-            _statusBannerMessage.value = "Sign in with Google on the Welcome tab to create synced Cloud Workspaces"
-            openWelcomeTab()
+            val newProjectId = "local_proj_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            val newProject = Project(
+                id = newProjectId,
+                ownerName = "Developer",
+                name = cleanName,
+                description = cleanDesc.ifBlank { "Saved local workspace in CodePulse Studio" },
+                branch = cleanBranch,
+                language = cleanLang,
+                shareCode = "LOCAL",
+                collaboratorSummary = "Saved on device"
+            )
+            val (mainPath, mainName, mainLang, mainContent) = when (cleanLang.lowercase()) {
+                "python" -> listOf(
+                    "src/main.py",
+                    "main.py",
+                    "python",
+                    "# $cleanName\n\ndef main():\n    print(\"Hello from $cleanName\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                )
+                "typescript" -> listOf(
+                    "src/index.ts",
+                    "index.ts",
+                    "typescript",
+                    "// $cleanName\n\nexport function start(): void {\n  console.log(\"Running $cleanName\");\n}\n\nstart();\n"
+                )
+                "javascript" -> listOf(
+                    "src/index.js",
+                    "index.js",
+                    "javascript",
+                    "// $cleanName\n\nconsole.log(\"Running $cleanName\");\n"
+                )
+                "html", "web" -> listOf(
+                    "index.html",
+                    "index.html",
+                    "html",
+                    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>$cleanName</title>\n</head>\n<body>\n  <h1>$cleanName</h1>\n</body>\n</html>\n"
+                )
+                else -> listOf(
+                    "src/main/Main.kt",
+                    "Main.kt",
+                    "kotlin",
+                    "package com.codepulse.workspace\n\nfun main() {\n    println(\"Welcome to $cleanName\")\n}\n"
+                )
+            }
+            val mainFile = CodeFile(
+                id = "local_${UUID.randomUUID().toString().take(8)}",
+                projectId = newProjectId,
+                path = mainPath,
+                name = mainName,
+                language = mainLang,
+                content = mainContent
+            )
+            val readmeFile = CodeFile(
+                id = "local_${UUID.randomUUID().toString().take(8)}",
+                projectId = newProjectId,
+                path = "README.md",
+                name = "README.md",
+                language = "markdown",
+                content = "# $cleanName\n\n${cleanDesc.ifBlank { "Created in CodePulse Studio." }}\n"
+            )
+            _localProjects.value = listOf(newProject) + _localProjects.value
+            _localScratchFiles.value = _localScratchFiles.value + mainFile + readmeFile
+            _selectedProjectId.value = newProjectId
+            _openFileIds.value = listOf(mainFile.id)
+            _activeFileId.value = mainFile.id
+            _editorBuffer.value = mainFile.content
+            _cursorLine.value = 1
+            _cursorColumn.value = 1
+            _isDirtyBuffer.value = false
+            _isWelcomeTabActive.value = false
+            scheduleWorkspacePersist(immediate = true)
+            appendOutputLog("Workspace", "Created & saved local workspace '$cleanName' on branch '$cleanBranch'")
+            _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+                "✓ تم إنشاء وحفظ المشروع '$cleanName' بنجاح"
+            } else {
+                "✓ Created & saved workspace '$cleanName' on branch '$cleanBranch'"
+            }
             return
         }
         viewModelScope.launch {
-            repository.createProject(name, description, language, branch, seedStarterFiles = true)
+            repository.createProject(cleanName, cleanDesc, cleanLang, cleanBranch, seedStarterFiles = true)
                 .onSuccess { newId ->
                     _selectedProjectId.value = newId
                     _isWelcomeTabActive.value = false
-                    appendOutputLog("Workspace", "Created cloud workspace '$name' on branch '$branch'")
-                    _statusBannerMessage.value = "Created workspace '$name' on branch '$branch'"
+                    scheduleWorkspacePersist(immediate = true)
+                    appendOutputLog("Workspace", "Created cloud workspace '$cleanName' on branch '$cleanBranch'")
+                    _statusBannerMessage.value = if (_appLanguage.value == "ar") {
+                        "✓ تم إنشاء وحفظ المشروع السحابي '$cleanName'"
+                    } else {
+                        "✓ Created workspace '$cleanName' on branch '$cleanBranch'"
+                    }
                 }
                 .onFailure { e ->
                     _statusBannerMessage.value = "Failed to create workspace: ${e.localizedMessage}"
@@ -1847,7 +2972,8 @@ class IdeViewModel(
             )
             _localScratchFiles.value = _localScratchFiles.value + newLocalFile
             openFile(newLocalFile)
-            appendOutputLog("Explorer", "Created local file $path")
+            scheduleWorkspacePersist(immediate = true)
+            appendOutputLog("Explorer", "Created & saved local file $path")
             return
         }
 
@@ -1857,6 +2983,7 @@ class IdeViewModel(
                     _isWelcomeTabActive.value = false
                     _activeFileId.value = fileId
                     _openFileIds.value = (_openFileIds.value + fileId).distinct()
+                    scheduleWorkspacePersist(immediate = true)
                     appendOutputLog("Explorer", "Created cloud file $path")
                     _statusBannerMessage.value = "Created file $path"
                 }
@@ -1870,11 +2997,13 @@ class IdeViewModel(
         if (!isSignedIn) {
             _localScratchFiles.value = _localScratchFiles.value.filterNot { it.id == file.id }
             closeFileTab(file.id, allFiles)
+            scheduleWorkspacePersist(immediate = true)
             return
         }
         viewModelScope.launch {
             repository.deleteCodeFile(projectId, file.id).onSuccess {
                 closeFileTab(file.id, allFiles)
+                scheduleWorkspacePersist(immediate = true)
                 appendOutputLog("Explorer", "Deleted file ${file.path}")
                 _statusBannerMessage.value = "Deleted ${file.name}"
             }
@@ -1889,14 +3018,17 @@ class IdeViewModel(
         } else {
             current + folderPath
         }
+        scheduleWorkspacePersist()
     }
 
     fun expandAllFolders(allFiles: List<CodeFile>) {
         _expandedFolders.value = extractAllFolderPaths(allFiles, _customFolders.value)
+        scheduleWorkspacePersist()
     }
 
     fun collapseAllFolders() {
         _expandedFolders.value = emptySet()
+        scheduleWorkspacePersist()
     }
 
     fun createCustomFolder(folderPath: String) {
@@ -1911,6 +3043,7 @@ class IdeViewModel(
             expanded.add(acc)
         }
         _expandedFolders.value = expanded
+        scheduleWorkspacePersist()
         appendOutputLog("Explorer", "Created folder '$clean'")
         _statusBannerMessage.value = "Created workspace folder '$clean'"
     }
@@ -1923,6 +3056,7 @@ class IdeViewModel(
             _localScratchFiles.value = _localScratchFiles.value.map {
                 if (it.id == file.id) it.copy(path = cleanPath, name = newName) else it
             }
+            scheduleWorkspacePersist(immediate = true)
             return
         }
         viewModelScope.launch {
@@ -2025,8 +3159,14 @@ class IdeViewModel(
     }
 
     fun switchBranch(project: Project, newBranch: String) {
+        val cleanBranch = newBranch.trim().take(60).ifBlank { return }
         if (!isSignedIn) {
-            _statusBannerMessage.value = "Sign in with Google to switch synchronized branches"
+            _localProjects.value = _localProjects.value.map {
+                if (it.id == project.id) it.copy(branch = cleanBranch) else it
+            }
+            scheduleWorkspacePersist(immediate = true)
+            appendOutputLog("Git", "Checked out local branch '$cleanBranch'")
+            _statusBannerMessage.value = "Switched active branch to '$cleanBranch'"
             return
         }
         viewModelScope.launch {
@@ -2197,7 +3337,7 @@ class IdeViewModel(
                         if (!isSignedIn) {
                             val localFile = CodeFile(
                                 id = "local_gh_${UUID.randomUUID().toString().take(8)}",
-                                projectId = activeProject?.id ?: "local_default_workspace",
+                                projectId = activeProject?.id ?: _selectedProjectId.value ?: _localProjects.value.firstOrNull()?.id ?: "local_workspace",
                                 name = pulled.name,
                                 path = pulled.path,
                                 language = pulled.language,
@@ -2236,6 +3376,7 @@ class IdeViewModel(
                 }
 
                 firstImportedFile?.let { openFile(it) }
+                scheduleWorkspacePersist(immediate = true)
                 val msg = if (_appLanguage.value == "ar") {
                     "✓ تم جلب ${result.files.size} ملف من $fullSlug (${result.branch} @ #${result.commitSha})"
                 } else {
@@ -2433,7 +3574,7 @@ class IdeViewModel(
                         if (!isSignedIn) {
                             val localFile = CodeFile(
                                 id = "local_zip_${UUID.randomUUID().toString().take(8)}",
-                                projectId = activeProject?.id ?: "local_default_workspace",
+                                projectId = activeProject?.id ?: _selectedProjectId.value ?: _localProjects.value.firstOrNull()?.id ?: "local_workspace",
                                 name = pulled.name,
                                 path = pulled.path,
                                 language = pulled.language,
@@ -2469,6 +3610,7 @@ class IdeViewModel(
                     }
                 }
                 firstFile?.let { openFile(it) }
+                scheduleWorkspacePersist(immediate = true)
                 extracted.size
             }.onSuccess { count ->
                 val msg = if (_appLanguage.value == "ar") {
@@ -2631,6 +3773,7 @@ class IdeViewModel(
             _localFontSizeSp.value = fontSizeSp.toLong()
             _localWordWrap.value = wordWrap
             _localShowMinimap.value = showMinimap
+            scheduleWorkspacePersist(immediate = true)
             _statusBannerMessage.value = "Applied color theme '${IdeThemes.fromId(themeId).name}'"
             return
         }
@@ -2666,6 +3809,7 @@ class IdeViewModel(
         _aiThinkingTrace.value = null
         _aiActionStatus.value = null
         _aiUiState.value = AiUiState.Idle
+        persistChatHistoryNow()
     }
 
     fun attachUrisToAiPrompt(uris: List<android.net.Uri>) {
@@ -2718,7 +3862,7 @@ class IdeViewModel(
             val projects = (projectsState.value as? DataUiState.Success)?.data.orEmpty()
             val selectedProject = projects.find { it.id == _selectedProjectId.value }
                 ?: projects.firstOrNull()
-                ?: Project(id = "local_default_workspace", name = "CodePulse Workspace")
+                ?: Project(id = _selectedProjectId.value ?: _localProjects.value.firstOrNull()?.id ?: "local_workspace", name = "CodePulse Workspace")
             val cleanName = attachment.name.substringAfterLast('/').ifBlank { "UploadedFile.txt" }
             val targetPath = if (cleanName.contains('/')) cleanName else "src/uploaded/$cleanName"
             val lang = WorkspaceAgentProtocol.inferLanguageFromPath(targetPath)
@@ -2741,6 +3885,7 @@ class IdeViewModel(
                 )
                 _localScratchFiles.value = _localScratchFiles.value + localFile
                 openFile(localFile)
+                scheduleWorkspacePersist(immediate = true)
             } else {
                 val newId = repository.createCodeFile(
                     project = selectedProject,
@@ -2782,9 +3927,11 @@ class IdeViewModel(
             }
     }
 
-    private fun appendAiChatTurn(turn: AiChatTurn) {
-        val updated = (_aiChatMessages.value + turn).takeLast(40)
+    internal fun appendAiChatTurn(turn: AiChatTurn) {
+        val updated = (_aiChatMessages.value + turn).takeLast(60)
         _aiChatMessages.value = updated
+        persistChatHistoryNow()
+        scheduleWorkspacePersist(immediate = true)
     }
 
     fun undoLastAiEditorWrite(activeFile: CodeFile?) {
@@ -2843,7 +3990,7 @@ class IdeViewModel(
         val projects = (projectsState.value as? DataUiState.Success)?.data.orEmpty()
         val activeProject = projects.find { it.id == _selectedProjectId.value }
             ?: projects.firstOrNull()
-            ?: Project(id = "local_default_workspace", name = "CodePulse Workspace")
+            ?: Project(id = _selectedProjectId.value ?: _localProjects.value.firstOrNull()?.id ?: "local_workspace", name = "CodePulse Workspace")
 
         val parentFolder = targetPath.substringBeforeLast('/', "")
         if (parentFolder.isNotEmpty()) {
@@ -2861,6 +4008,7 @@ class IdeViewModel(
             )
             _localScratchFiles.value = _localScratchFiles.value + newLocalFile
             openFile(newLocalFile)
+            scheduleWorkspacePersist(immediate = true)
             appendOutputLog("Explorer", "AI created project file $targetPath")
             return newLocalFile
         }
@@ -2951,6 +4099,7 @@ class IdeViewModel(
             }
 
             if (deleted) {
+                scheduleWorkspacePersist(immediate = true)
                 appendOutputLog("AI Agent", "Confirmed deletion of ${pending.path}")
                 _statusBannerMessage.value = if (_appLanguage.value == "ar") {
                     "تم حذف الملف ${pending.name}"
@@ -2958,6 +4107,7 @@ class IdeViewModel(
                     "Deleted ${pending.path}"
                 }
             }
+            persistChatHistoryNow()
         }
     }
 
@@ -2973,6 +4123,7 @@ class IdeViewModel(
                 turn
             }
         }
+        persistChatHistoryNow()
         if (pending != null) {
             appendOutputLog("AI Agent", "Cancelled deletion of ${pending.path}")
             _statusBannerMessage.value = if (_appLanguage.value == "ar") {
@@ -3061,33 +4212,40 @@ class IdeViewModel(
             val initialFiles = (filesState.value as? DataUiState.Success)?.data.orEmpty()
             val snapshotFileCount = initialFiles.size
             val livePentestActive = _isLivePentestingEnabled.value
-            val systemInstruction = if (isPureFastChat) {
-                WorkspaceAgentProtocol.buildFastChatSystemInstruction(
-                    provider = requestedProvider,
-                    thinkingLevel = thinkingLevel,
-                    activeProjectName = selectedProject.name.ifBlank { "CodePulse Workspace" },
-                    livePentestingMode = livePentestActive
-                )
-            } else {
-                val initialProblems = analyzeWorkspaceProblems(initialFiles, activeFile?.id, _editorBuffer.value)
-                val snapshot = WorkspaceAgentProtocol.buildSnapshot(
-                    projects = projects,
-                    selectedProject = selectedProject,
-                    files = initialFiles,
-                    activeFile = activeFile,
-                    activeBuffer = _editorBuffer.value,
-                    problems = initialProblems
-                )
-                WorkspaceAgentProtocol.buildWorkspaceAgentSystemInstruction(
-                    provider = requestedProvider,
-                    thinkingLevel = thinkingLevel,
-                    snapshot = snapshot,
-                    isChatHint = isChatPrompt,
-                    livePentestingMode = livePentestActive
-                )
-            }
-
             val originalBufferSnapshot = _editorBuffer.value
+            val systemInstruction = withContext(Dispatchers.Default) {
+                if (isPureFastChat) {
+                    WorkspaceAgentProtocol.buildFastChatSystemInstruction(
+                        provider = requestedProvider,
+                        thinkingLevel = thinkingLevel,
+                        activeProjectName = selectedProject.name.ifBlank { "CodePulse Workspace" },
+                        livePentestingMode = livePentestActive
+                    )
+                } else {
+                    val cachedProblems = problemsState.value
+                    val initialProblems = if (cachedProblems.isNotEmpty()) {
+                        cachedProblems
+                    } else {
+                        analyzeWorkspaceProblems(initialFiles, activeFile?.id, originalBufferSnapshot) +
+                            _manualDirectoryScanProblems.value
+                    }
+                    val snapshot = WorkspaceAgentProtocol.buildSnapshot(
+                        projects = projects,
+                        selectedProject = selectedProject,
+                        files = initialFiles,
+                        activeFile = activeFile,
+                        activeBuffer = originalBufferSnapshot,
+                        problems = initialProblems
+                    )
+                    WorkspaceAgentProtocol.buildWorkspaceAgentSystemInstruction(
+                        provider = requestedProvider,
+                        thinkingLevel = thinkingLevel,
+                        snapshot = snapshot,
+                        isChatHint = isChatPrompt,
+                        livePentestingMode = livePentestActive
+                    )
+                }
+            }
             if (isInlineEditorMode && !isChatPrompt) {
                 _undoAiBufferSnapshot.value = originalBufferSnapshot
             }
@@ -3123,7 +4281,7 @@ class IdeViewModel(
                 val liveChatStreamCallback: ((String) -> Unit)? = if (isChatPrompt || !isInlineEditorMode) {
                     { rawPartial ->
                         val now = System.currentTimeMillis()
-                        if (now - lastStreamUiEmitMs >= 85L) {
+                        if (now - lastStreamUiEmitMs >= 40L) {
                             val preview = WorkspaceAgentProtocol.extractStreamedChatPreview(rawPartial)
                             if (preview.isNotBlank()) {
                                 lastStreamUiEmitMs = now
@@ -3134,12 +4292,25 @@ class IdeViewModel(
                 } else {
                     null
                 }
+                var lastCodePreviewEmitMs = 0L
+                val throttledLiveCodePreview: ((String, Int) -> Unit)? = if (isInlineEditorMode && !isChatPrompt) {
+                    { partialCode, linesNow ->
+                        val now = System.currentTimeMillis()
+                        if (partialCode.isNotBlank() && now - lastCodePreviewEmitMs >= 40L) {
+                            lastCodePreviewEmitMs = now
+                            _editorBuffer.value = partialCode
+                            _aiActionStatus.value = "⚡ ${activeProvider.displayName} is writing ($linesNow lines)…"
+                        }
+                    }
+                } else {
+                    null
+                }
 
-                for (step in 0 until 4) {
+                for (step in 0 until 5) {
                     val stepProvider = activeProvider
                     val stepAttachments = if (step == 0) currentAttachments else emptyList()
                     val stepResponse = try {
-                        withTimeout(180_000L) {
+                        withTimeout(90_000L) {
                             multiModelAiClient.generateWorkspaceAgentStep(
                                 provider = stepProvider,
                                 thinkingLevel = thinkingLevel,
@@ -3148,16 +4319,7 @@ class IdeViewModel(
                                 history = loopHistory,
                                 attachments = stepAttachments,
                                 enableExtendedThinking = !isChatPrompt && thinkingLevel == AiThinkingLevel.HIGH,
-                                onLiveCodePreview = if (isInlineEditorMode && !isChatPrompt && step == 0) {
-                                    { partialCode, linesNow ->
-                                        if (partialCode.isNotBlank()) {
-                                            _editorBuffer.value = partialCode
-                                            _aiActionStatus.value = "⚡ ${activeProvider.displayName} is writing ($linesNow lines)…"
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
+                                onLiveCodePreview = if (step == 0) throttledLiveCodePreview else null,
                                 onLiveTextChunk = liveChatStreamCallback
                             )
                         }
@@ -3173,7 +4335,7 @@ class IdeViewModel(
                                 requestedProvider = stepProvider,
                                 actualProvider = directGoogleFallback
                             )
-                            withTimeout(180_000L) {
+                            withTimeout(90_000L) {
                                 multiModelAiClient.generateWorkspaceAgentStep(
                                     provider = directGoogleFallback,
                                     thinkingLevel = thinkingLevel,
@@ -3182,16 +4344,7 @@ class IdeViewModel(
                                     history = loopHistory,
                                     attachments = stepAttachments,
                                     enableExtendedThinking = !isChatPrompt && thinkingLevel == AiThinkingLevel.HIGH,
-                                    onLiveCodePreview = if (isInlineEditorMode && !isChatPrompt) {
-                                        { partialCode, linesNow ->
-                                            if (partialCode.isNotBlank()) {
-                                                _editorBuffer.value = partialCode
-                                                _aiActionStatus.value = "⚡ ${activeProvider.displayName} is writing ($linesNow lines)…"
-                                            }
-                                        }
-                                    } else {
-                                        null
-                                    },
+                                    onLiveCodePreview = throttledLiveCodePreview,
                                     onLiveTextChunk = liveChatStreamCallback
                                 )
                             }
@@ -3222,7 +4375,7 @@ class IdeViewModel(
                         emptyList()
                     }
 
-                    if ((newPathsToRead.isNotEmpty() || newWebQueries.isNotEmpty() || newSecurityTargets.isNotEmpty()) && step < 3) {
+                    if ((newPathsToRead.isNotEmpty() || newWebQueries.isNotEmpty() || newSecurityTargets.isNotEmpty()) && step < 4) {
                         val toolResultPrompts = mutableListOf<String>()
 
                         if (newPathsToRead.isNotEmpty()) {
@@ -3273,21 +4426,40 @@ class IdeViewModel(
                         if (newSecurityTargets.isNotEmpty()) {
                             alreadyScannedSecurityTargets += newSecurityTargets.map { it.lowercase() }
                             val targetSummary = newSecurityTargets.joinToString(", ") { it.take(32) }
-                            _aiActionStatus.value = "🛡️ ${activeProvider.displayName} auditing security: $targetSummary…"
-                            _aiUiState.value = AiUiState.Streaming("🛡️ Running live security audit on: $targetSummary…")
-                            val scanResults = com.example.data.remote.SecurityAuditEngine.runTargetsScan(
-                                targets = newSecurityTargets,
-                                workspaceFiles = initialFiles
+                            _aiActionStatus.value = "🛡️ ${activeProvider.displayName} auditing website security: $targetSummary…"
+                            _aiUiState.value = AiUiState.Streaming("🛡️ Running live website security audit on: $targetSummary…")
+                            val scanResults = withTimeoutOrNull(22_000L) {
+                                SecurityAuditEngine.runTargetsScan(
+                                    targets = newSecurityTargets,
+                                    workspaceFiles = initialFiles,
+                                    websiteOnly = _isLivePentestingEnabled.value
+                                )
+                            } ?: listOf(
+                                SecurityScanResult(
+                                    target = targetSummary,
+                                    summary = "Website security audit timed out after 22s for: $targetSummary",
+                                    findings = emptyList()
+                                )
                             )
+                            _lastSecurityAuditReport.value = SecurityAuditEngine.buildMarkdownSecurityReport(scanResults)
+                            val webProblems = scanResults.flatMap { SecurityAuditEngine.securityScanResultToProblems(it) }
+                            if (webProblems.isNotEmpty()) {
+                                _manualDirectoryScanProblems.value = webProblems
+                                val firstWeb = scanResults.firstOrNull { !it.target.startsWith("workspace", true) }
+                                if (firstWeb != null) {
+                                    _lastVulnScanSummary.value = "Website Pentest (${firstWeb.target}): ${webProblems.size} issue(s) | Grade ${firstWeb.grade}"
+                                }
+                            }
+                            scheduleWorkspacePersist(immediate = true)
                             scanResults.forEach { res ->
                                 readBadges += AgentTurnBadge(
-                                    label = "🛡️ Audit: ${res.target.take(22)}",
+                                    label = "🛡️ Audit ${res.grade}: ${res.target.take(18)}",
                                     path = res.target,
                                     kind = "security"
                                 )
-                                appendOutputLog("Security Auditor", res.summary)
+                                appendOutputLog("Website Pentest", res.summary)
                             }
-                            toolResultPrompts += com.example.data.remote.SecurityAuditEngine.formatScanResultsForPrompt(scanResults)
+                            toolResultPrompts += SecurityAuditEngine.formatScanResultsForPrompt(scanResults)
                         }
 
                         loopHistory += AiChatHistoryEntry(role = "user", content = currentStepPrompt)
@@ -3602,6 +4774,7 @@ class IdeViewModel(
                     // Restore buffer if a streaming preview touched it unnecessarily
                     _editorBuffer.value = originalBufferSnapshot
                 }
+                scheduleWorkspacePersist(immediate = true)
 
                 val allBadges = (readBadges + mutationBadges).distinctBy { "${it.kind}:${it.path}:${it.label}" }
                 val rawReasoning = finalStepResponse?.rawReasoning.orEmpty()
@@ -3699,7 +4872,7 @@ class IdeViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Workspace AI agent timed out", e)
-                val timeoutMsg = "⚠ ${activeProvider.displayName} timed out after 180s."
+                val timeoutMsg = "⚠ ${activeProvider.displayName} timed out after 90s."
                 _aiActionStatus.value = timeoutMsg
                 _aiUiState.value = AiUiState.Error(timeoutMsg)
                 appendAiChatTurn(
@@ -3836,13 +5009,13 @@ class IdeViewModel(
                 appendLine("Auto-detect the programming language and context of file '$fileName' around cursor line $lineNum.")
                 appendLine("Provide a concise, high-value code completion or next logical method/statement to insert at line $lineNum.")
                 appendLine("Current file content:")
-                appendLine(code.take(6000))
+                appendLine(code.take(4000))
             }
 
             try {
                 var activeProvider = provider
                 val json = try {
-                    withTimeout(60_000L) {
+                    withTimeout(30_000L) {
                         multiModelAiClient.generateInlineCompletionJson(provider, thinkingLevel, prompt)
                     }
                 } catch (e: CancellationException) {
@@ -3853,7 +5026,7 @@ class IdeViewModel(
                         activeProvider = directGoogleFallback
                         _selectedAiProvider.value = directGoogleFallback
                         appendOutputLog("Firebase AI", "App Check blocked SSO inline completion; retrying via saved ${directGoogleFallback.displayName}.")
-                        withTimeout(60_000L) {
+                        withTimeout(30_000L) {
                             multiModelAiClient.generateInlineCompletionJson(directGoogleFallback, thinkingLevel, prompt)
                         }
                     } else {
@@ -3874,7 +5047,7 @@ class IdeViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI auto-completion timed out", e)
-                _statusBannerMessage.value = "AI auto-completion timed out after 60s."
+                _statusBannerMessage.value = "AI auto-completion timed out after 30s."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3903,7 +5076,11 @@ class IdeViewModel(
                 it.vendor == AiVendorGroup.GOOGLE_API && it.modelId.equals(provider.modelId, ignoreCase = true)
             }
         }
-        return _availableAiModels.value.firstOrNull { it.vendor == AiVendorGroup.GOOGLE_API }
+        return _availableAiModels.value.firstOrNull {
+            it.vendor == AiVendorGroup.GOOGLE_API && it.modelId.equals(provider.modelId, ignoreCase = true)
+        } ?: _availableAiModels.value.firstOrNull {
+            it.vendor == AiVendorGroup.GOOGLE_API && it.modelId.contains("flash", ignoreCase = true)
+        } ?: _availableAiModels.value.firstOrNull { it.vendor == AiVendorGroup.GOOGLE_API }
     }
 
     fun acceptInlineSuggestion(activeFile: CodeFile?) {
